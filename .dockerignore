@@ -1,0 +1,9 @@
+node_modules
+dist
+.git
+.gitignore
+reports
+paper
+*.log
+.env
+.env.*

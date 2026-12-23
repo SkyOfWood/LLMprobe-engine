@@ -1,0 +1,27 @@
+services:
+  probe-web:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: llmprobe-engine:local
+    container_name: llmprobe-web
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./reports:/reports
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "const h=require('http');h.get({host:'127.0.0.1',port:3000,path:'/api/health'},r=>process.exit(r.statusCode===200?0:1)).on('error',()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  probe-cli:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: llmprobe-engine:local
+    profiles: ["cli"]
+    volumes:
+      - ./reports:/reports
+    entrypoint: ["node", "dist/cli.js"]
