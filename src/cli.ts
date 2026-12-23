@@ -11,6 +11,9 @@ import { computeAc1b, statsFromLogs } from "./proxy-analyzer.js";
 import type { ProxyLogEntry, } from "./proxy-log-store.js";
 import type { LiveStats } from "./proxy-server.js";
 import { describeIdentitySignals } from "./identity-signals/describe.js";
+import { describeUpstreamSource } from "./upstream-source/index.js";
+import { describeAntiDilution } from "./anti-dilution.js";
+import { startWebServer } from "./web-server.js";
 import * as fs from "fs";
 import * as path from "path";
 
@@ -62,8 +65,18 @@ program
   .option("--judge-threshold <n>", "Judge score threshold 1-10 (default: 7)", "7")
   .option("--claimed-model <model>", "Model name the vendor claims — used for identity verification")
   .option("--identity-probes", "Also send the small active identity requests chosen by the claim (Claude / GPT / Gemini)", false)
-  .option("--anthropic-base-url <url>", "Anthropic Messages endpoint for the Claude identity requests (e.g. https://api.example.com/v1)")
+  .option("--anthropic-base-url <url>", "Anthropic Messages endpoint for the Claude identity requests")
   .option("--anthropic-api-key <key>", "Key for --anthropic-base-url (default: --api-key)")
+  .option("--gemini-base-url <url>", "Google Gemini native endpoint for Gemini 4 deep protocol probes")
+  .option("--gemini-api-key <key>", "Key for --gemini-base-url (default: --api-key)")
+  .option("--upstream-probe", "Also send harmless boundary error probes for upstream cloud provider detection", false)
+  .option("--concurrency <n>", "Number of concurrent probe requests (1-10, default: 5)", "5")
+  .option("--groups <list>", "Comma-separated probe groups to run (quality,security,integrity,identity,submodel)")
+  .option("--skip-base-probes", "Skip OpenAI base probes and run only active identity / native + upstream probes", false)
+  .option("--anti-dilution", "Run the 8-part relay anti-dilution verification suite", false)
+  .option("--ref-aistudio-key <key>", "Official Google AI Studio API key for cross-source thoughtSignature replay")
+  .option("--ref-vertex-url <url>", "Official Vertex AI Gemini base URL for cross-source thoughtSignature replay")
+  .option("--ref-vertex-key <key>", "Official Vertex AI API key for cross-source thoughtSignature replay")
   .option("--quiet", "Suppress per-probe progress output", false)
   .action(async (opts: {
     baseUrl: string;
@@ -83,6 +96,16 @@ program
     identityProbes: boolean;
     anthropicBaseUrl?: string;
     anthropicApiKey?: string;
+    geminiBaseUrl?: string;
+    geminiApiKey?: string;
+    upstreamProbe: boolean;
+    concurrency: string;
+    groups?: string;
+    skipBaseProbes: boolean;
+    antiDilution: boolean;
+    refAistudioKey?: string;
+    refVertexUrl?: string;
+    refVertexKey?: string;
     quiet: boolean;
   }) => {
     const timeoutMs = parseInt(opts.timeout, 10) || 180_000;
@@ -151,14 +174,26 @@ program
       modelId: opts.model,
       includeOptional: opts.includeOptional,
       timeoutMs,
+      concurrency: parseInt(opts.concurrency, 10) || 5,
+      selectedGroups: opts.groups ? opts.groups.split(",").map((s) => s.trim()).filter(Boolean) : undefined,
+      skipBaseProbes: opts.skipBaseProbes,
+      antiDilution: opts.antiDilution,
+      antiDilutionRefs: {
+        aiStudioApiKey: opts.refAistudioKey,
+        vertexBaseUrl: opts.refVertexUrl,
+        vertexApiKey: opts.refVertexKey,
+      },
       judge,
       baseline,
       claimedModel: opts.claimedModel,
       identityProbes: {
-        active: opts.identityProbes,
+        active: opts.identityProbes || Boolean(opts.geminiBaseUrl || opts.anthropicBaseUrl),
         anthropicBaseUrl: opts.anthropicBaseUrl,
         anthropicApiKey: opts.anthropicApiKey,
+        geminiBaseUrl: opts.geminiBaseUrl,
+        geminiApiKey: opts.geminiApiKey,
       },
+      upstreamProbe: opts.upstreamProbe || opts.identityProbes || Boolean(opts.geminiBaseUrl || opts.anthropicBaseUrl),
       onProgress: (result, index, total) => {
         if (!opts.quiet) {
           const ic = icon(result);
@@ -202,6 +237,29 @@ program
         if (ia.riskFlags.length > 0) {
           console.error(`  Risk flags: ${ia.riskFlags.length} endpoint anomalies reduce confidence`);
           for (const f of ia.riskFlags.slice(0, 3)) console.error(`    ${WARN_ICON} ${f.slice(0, 80)}`);
+        }
+      }
+
+      if (report.identitySignals) {
+        const lines = describeIdentitySignals(report.identitySignals);
+        if (lines.length > 0) {
+          console.error("");
+          for (const line of lines) console.error(`  ${line}`);
+        }
+      }
+
+      if (report.upstreamSource) {
+        const lines = describeUpstreamSource(report.upstreamSource);
+        if (lines.length > 0) {
+          console.error("");
+          for (const line of lines) console.error(`  ${line}`);
+        }
+      }
+
+      if (report.antiDilution) {
+        console.error("");
+        for (const line of describeAntiDilution(report.antiDilution).split("\n")) {
+          console.error(`  ${line}`);
         }
       }
 
@@ -761,6 +819,21 @@ program
 
     const exitCode = result.verdict === "error" || result.verdict === "failed" ? 1 : 0;
     process.exit(exitCode);
+  });
+
+// ── web command ───────────────────────────────────────────────────────────────
+
+program
+  .command("web")
+  .description("Start the lightweight local Web UI dashboard (API keys stay in memory only)")
+  .option("--host <host>", "Bind host", "127.0.0.1")
+  .option("--port <port>", "Bind port", "3000")
+  .action(async (opts: { host: string; port: string }) => {
+    const port = parseInt(opts.port, 10) || 3000;
+    const { host, port: actualPort } = await startWebServer({ host: opts.host, port });
+    console.error(`\nBazaarLink Probe Engine — Web UI`);
+    console.error(`  Listening : ${host}:${actualPort}`);
+    console.error(`  Security  : API keys are kept strictly in memory and never written to disk.\n`);
   });
 
 program.parse();
