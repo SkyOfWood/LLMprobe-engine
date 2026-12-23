@@ -15,6 +15,7 @@ export {
 export type {
   GeminiTokClass, GeminiG4Sub, GeminiTokenizerClass, GeminiClaim, GeminiIdentityOutcome, GeminiIdentityJudgement, GeminiActiveProbeId, GeminiActiveSignal,
 } from "./gemini-identity.js";
+export * from "./gemini-native.js";
 export * from "./identity-rules.js";
 export * from "./transport.js";
 export * from "./run.js";

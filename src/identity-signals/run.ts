@@ -1,4 +1,4 @@
-// src/identity-signals/run.ts — collects the identity signals of one run (v0.12.0).
+// src/identity-signals/run.ts — collects the identity signals of one run (v0.13.0).
 //
 // Passive (always, zero requests): the tokenizer differences of the probes the run already sent, the Claude tokenizer generation and the
 // Gemini tokenizer generation.
@@ -6,7 +6,9 @@
 //   · Claude claim + an Anthropic Messages endpoint: API behaviour (2–5 tiny requests, 15 s budget), output cap (1), one thinking request
 //     whose signature header is read;
 //   · GPT claim: the GPT identity probe (≤ 7 tiny requests in three stages);
-//   · Gemini claim: short-sentence token count and output cap (2).
+//   · Gemini claim: short-sentence token count and output cap (2) via OpenAI-compatible endpoint, PLUS
+//     when a native Gemini endpoint (--gemini-base-url) is supplied, Gemini 4 native protocol deep probes
+//     (thinkingBudget reject, thinkingLevel matrix, thoughtSignature tamper, usageMetadata, sync 40k cap).
 
 import { canonicalClaudeId, isRefusal, normalizeClaimedModel, type CallLike } from "./common.js";
 import { analyzeTokenizerDiff, type TokenizerDiffSignal, type UsageItem } from "./tokenizer-diff.js";
@@ -24,7 +26,10 @@ import {
   buildGeminiActiveBody, classifyGeminiTokenizer, collectGeminiActive, geminiClaim, judgeGeminiIdentity,
   type GeminiActiveSignal, type GeminiIdentityJudgement, type GeminiTokenizerClass,
 } from "./gemini-identity.js";
-import { sendAnthropicMessages, sendOpenaiChat, type Endpoint } from "./transport.js";
+import {
+  GEMINI_NATIVE_CALL_TIMEOUT_MS, collectGeminiNative, type GeminiNativeSignal,
+} from "./gemini-native.js";
+import { sendAnthropicMessages, sendGeminiGenerateContent, sendOpenaiChat, type Endpoint } from "./transport.js";
 
 export interface IdentitySignals {
   tokenizerDiff: TokenizerDiffSignal;
@@ -35,6 +40,8 @@ export interface IdentitySignals {
   claudeSignatureHeader?: SignatureHeaderSummary | null;
   openaiIdentity?: OpenaiIdentitySignal | null;
   geminiActive?: GeminiActiveSignal | null;
+  /** v0.13.0: Gemini 4 native protocol deep probe signal (populated when --gemini-base-url is supplied). */
+  geminiNative?: GeminiNativeSignal | null;
   /** What the Gemini readings say about a Gemini claim (null = not a Gemini claim). */
   geminiJudgement: GeminiIdentityJudgement | null;
 }
@@ -50,10 +57,15 @@ export interface IdentitySignalOptions {
   openai: Endpoint;
   /** Anthropic Messages endpoint (needed for the Claude active signals; absent → they are skipped). */
   anthropic?: Endpoint | null;
-  /** Injection point for tests: replaces both senders. */
+  /** Google Gemini native endpoint (--gemini-base-url; enables Gemini 4 native protocol deep probes). */
+  gemini?: Endpoint | null;
+  /** Optional callback for live stage progress (used by Web UI SSE stream). */
+  onStageProgress?: (stage: string, detail: string) => void;
+  /** Injection point for tests: replaces senders. */
   send?: {
     openai?: (body: Record<string, unknown>, timeoutMs: number) => Promise<CallLike>;
     anthropic?: (body: Record<string, unknown>, headers: Record<string, string>, timeoutMs: number) => Promise<CallLike>;
+    gemini?: (modelId: string, body: Record<string, unknown>, timeoutMs: number) => Promise<CallLike>;
   };
 }
 
@@ -81,6 +93,8 @@ export async function collectIdentitySignals(results: ReadonlyArray<UsageItem>, 
   const sendOpenai = opts.send?.openai ?? ((body, t) => sendOpenaiChat(opts.openai, body, t));
   const anth = opts.anthropic ?? null;
   const sendAnth = opts.send?.anthropic ?? (anth ? (body: Record<string, unknown>, h: Record<string, string>, t: number) => sendAnthropicMessages(anth, body, h, t) : null);
+  const gem = opts.gemini ?? null;
+  const sendGem = opts.send?.gemini ?? (gem ? (m: string, body: Record<string, unknown>, t: number) => sendGeminiGenerateContent(gem, m, body, t) : null);
 
   // Claude
   if (canonicalClaudeId(claim) && sendAnth && isClaudeApiBehaviorEligible("anthropic", claim)) {
@@ -113,9 +127,21 @@ export async function collectIdentitySignals(results: ReadonlyArray<UsageItem>, 
     }).catch(() => null);
   }
 
-  // Gemini
-  if (geminiClaim(claim) || /^gemini/.test(normalizeClaimedModel(claim))) {
+  // Gemini (OpenAI-compatible active signals + optional native protocol deep probes)
+  if (geminiClaim(claim) || /^gemini/.test(normalizeClaimedModel(claim)) || sendGem) {
     out.geminiActive = await collectGeminiActive((probe) => sendOpenai(buildGeminiActiveBody(opts.modelId, probe), 30_000)).catch(() => null);
+    if (sendGem) {
+      opts.onStageProgress?.("gemini_native", "开始执行 Gemini 原生协议深度探针 (8 项)...");
+      out.geminiNative = await collectGeminiNative(
+        claim,
+        (_probe, body) => sendGem(opts.modelId, body, GEMINI_NATIVE_CALL_TIMEOUT_MS),
+        (idx, total, _probe, label, res) => {
+          const st = res?.status !== null && res?.status !== undefined ? `HTTP ${res.status}` : (res?.error ?? "network error");
+          const dur = res?.durationMs != null ? ` (${(res.durationMs / 1000).toFixed(1)}s)` : "";
+          opts.onStageProgress?.("gemini_native", `[Gemini原生 ${idx}/${total}] ${label} → ${st}${dur}`);
+        },
+      ).catch(() => null);
+    }
     out.geminiJudgement = judgeGeminiIdentity(claim, geminiTokenizer, out.geminiActive);
   }
   return out;

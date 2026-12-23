@@ -132,14 +132,15 @@ export function classifyGeminiTokenizer(td: TokenizerDiffSignal | null | undefin
   return { v: GEMINI_TOKENIZER_CLASS_VERSION, cls, sub, hits: top.hits, evaluated, reason: null };
 }
 
-export interface GeminiClaim { gen: "g4" | "g3"; sub: "argon" | "carbon" | "neon" | "hydrogen" | null }
+export interface GeminiClaim { gen: "g4" | "g3"; sub: "argon" | "carbon" | "neon" | "hydrogen" | "helium" | null }
 
-/** Gemini-4 X or a 3.x Flash / Pro claim (relay decorations like "[tag]" or "-suffix" are ignored); anything else = null. */
+/** Gemini-4 X (including gemini-helium) or a 3.x Flash / Pro claim (relay decorations like "[tag]" or "-suffix" are ignored); anything else = null. */
 export function geminiClaim(claimedModel: string | null | undefined): GeminiClaim | null {
   if (typeof claimedModel !== "string") return null;
   const m = claimedModel.toLowerCase();
   const g4 = /gemini[-_ ]?4[-_ ]?(argon|carbon|neon|hydrogen)/.exec(m);
   if (g4) return { gen: "g4", sub: g4[1] as GeminiClaim["sub"] };
+  if (/gemini[-_ ]?(?:4[-_ ]?)?helium/.test(m)) return { gen: "g4", sub: "helium" };
   if (/gemini[-_ ]?3(?:\.\d+)?[-_ ]?(?:flash|pro)/.test(m)) return { gen: "g3", sub: null };
   return null;
 }

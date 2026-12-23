@@ -12,10 +12,16 @@ export interface CallLike {
   json: unknown | null;
   /** Transport error of a call that got no HTTP answer (read only to recognise a timeout). */
   error?: string | null;
+  /** Lower-cased raw HTTP response headers (optional, used by upstream-source detection). */
+  headers?: Record<string, string>;
+  /** Untruncated raw HTTP response body text (optional, used by upstream-source and native error checks). */
+  rawBody?: string;
+  /** Round-trip duration in milliseconds (optional). */
+  durationMs?: number;
 }
 
 /** The protocol an endpoint is addressed with. */
-export type Protocol = "openai" | "anthropic";
+export type Protocol = "openai" | "anthropic" | "gemini";
 
 /** Lower-case, provider prefix and `-latest` / `-YYYYMMDD` suffix dropped, dots → dashes
  *  ("anthropic/claude-opus-5.5" → "claude-opus-5-5"). */
