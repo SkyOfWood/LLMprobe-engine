@@ -4,14 +4,40 @@
 // Security guarantee: API keys are held strictly in memory for the duration of a probe request
 // and are NEVER logged, written to disk, or echoed back in API responses.
 
+import * as crypto from "crypto";
+import * as fs from "fs";
 import * as http from "http";
+import * as path from "path";
 import { formatFetchError, runProbes, type ProbeResult, type RunOptions, type RunReport } from "./runner.js";
 import { PROBE_SUITE } from "./probe-suite.js";
 import { classifyPreflightResult } from "./probe-preflight.js";
 import { buildGeminiGenerateContentUrl } from "./identity-signals/transport.js";
 import { describeIdentitySignals } from "./identity-signals/describe.js";
 import { describeUpstreamSource, formatUpstreamProviderLabel } from "./upstream-source/index.js";
-import { describeAntiDilution, formatAntiDilutionVerdictLabel } from "./anti-dilution.js";
+import { describeAntiDilution, detectModelFamily, formatAntiDilutionVerdictLabel, type ModelFamily } from "./anti-dilution.js";
+
+export interface HistorySummary {
+  id: string;
+  createdAt: string;
+  modelId: string;
+  claimedModel: string;
+  modelFamily: ModelFamily;
+  baseUrl: string;
+  maskedApiKey?: string;
+  verdict: "clean" | "suspicious" | "diluted" | "insufficient";
+  protocolTranslated: boolean;
+  protocolLabel?: string;
+  upstreamLabel?: string;
+  passCnt: number;
+  warnCnt: number;
+  failCnt: number;
+  durationMs: number;
+}
+
+export interface HistoryRecord {
+  summary: HistorySummary;
+  payload: unknown;
+}
 
 export interface EndpointCheckResult {
   name: "openai" | "gemini" | "anthropic";
@@ -23,6 +49,8 @@ export interface EndpointCheckResult {
   error: string | null;
   rawBodySnippet?: string;
   hint?: string;
+  /** Auto-sniffed protocol or translation hint (e.g. "OpenAI → Gemini" or "实际为 Gemini 原生协议"). */
+  detectedProtocol?: string;
 }
 
 export interface PreflightCheckSummary {
@@ -33,6 +61,8 @@ export interface PreflightCheckSummary {
 export interface WebServerOptions {
   port?: number;
   host?: string;
+  /** Directory to persist sanitized probe history JSON files. Pass null for in-memory only. */
+  historyDir?: string | null;
   /** Optional runner override for unit testing. */
   runner?: (opts: RunOptions) => Promise<RunReport>;
   /** Optional connectivity checker override for unit testing. */
@@ -250,7 +280,35 @@ async function checkSingleEndpoint(
     const latencyMs = Date.now() - t0;
     const rawBody = await res.text().catch(() => "");
     if (res.ok) {
-      return { name, target: url, ok: true, abort: false, status: res.status, latencyMs, error: null };
+      let detectedProtocol: string | undefined;
+      try {
+        const parsed = JSON.parse(rawBody) as Record<string, unknown>;
+        if (name === "gemini") {
+          const um = parsed.usageMetadata as Record<string, unknown> | undefined;
+          const bu = um?.billing_usage as Record<string, unknown> | undefined;
+          if (bu && (bu.source === "oai_chat" || bu.semantic === "openai")) {
+            detectedProtocol = "⚡ 检测到 Gemini → OpenAI 协议转译";
+          } else if (parsed.usage || parsed.choices) {
+            detectedProtocol = "⚡ 返回体含 OpenAI 结构（疑似转译）";
+          } else {
+            detectedProtocol = "Gemini 原生直通";
+          }
+        } else if (name === "openai") {
+          const choices = Array.isArray(parsed.choices) ? parsed.choices : [];
+          const msg = (choices[0] as Record<string, unknown> | undefined)?.message as Record<string, unknown> | undefined;
+          const rds = Array.isArray(msg?.reasoning_details) ? msg.reasoning_details : [];
+          const hasGemFormat = rds.some((d) => typeof (d as Record<string, unknown>)?.format === "string" && /gemini|google/i.test(String((d as Record<string, unknown>).format)));
+          const mStr = typeof parsed.model === "string" ? parsed.model : "";
+          if (hasGemFormat || parsed.usageMetadata || /^(google\/|models\/)?gemini/i.test(mStr)) {
+            detectedProtocol = "⚡ 检测到 OpenAI → Gemini 后端适配";
+          } else {
+            detectedProtocol = "OpenAI 兼容协议";
+          }
+        }
+      } catch {
+        /* ignore non-JSON */
+      }
+      return { name, target: url, ok: true, abort: false, status: res.status, latencyMs, error: null, detectedProtocol };
     }
     const { outcome, reason } = classifyPreflightResult(res.status, rawBody);
     return {
@@ -331,6 +389,20 @@ export async function checkConnectivity(opts: RunOptions): Promise<PreflightChec
     );
     if (!chatCheck.ok && chatCheck.status === null) {
       chatCheck.hint = `网络层可达（GET /models 返回 HTTP ${reach.status}，耗时 ${reach.latencyMs}ms），但模型推理接口超时：可能是思考模型响应较慢，或中转站非流式请求挂起。`;
+    } else if (!chatCheck.ok && (chatCheck.status === 404 || chatCheck.status === 400 || /\/v1beta/i.test(opts.baseUrl))) {
+      // Cross-protocol sniff: user might have pasted a Gemini native URL into the OpenAI Base URL field
+      const sniffGemUrl = buildGeminiGenerateContentUrl(opts.baseUrl, opts.modelId);
+      const sniffGem = await checkSingleEndpoint(
+        "gemini",
+        sniffGemUrl,
+        { "x-goog-api-key": opts.apiKey },
+        { contents: [{ role: "user", parts: [{ text: "hi" }] }], generationConfig: { maxOutputTokens: 16 } },
+        Math.min(15_000, timeoutMs),
+      );
+      if (sniffGem.ok) {
+        chatCheck.detectedProtocol = "⚡ 实际为 Gemini 原生协议";
+        chatCheck.hint = `协议自动识别：你填在主地址里的「${opts.baseUrl}」实际响应的是 Gemini 原生协议（:generateContent 成功），而不是 OpenAI /chat/completions！请把它填到「Gemini 原生地址」，主地址改填对应的 /v1 地址。`;
+      }
     }
     checks.push(chatCheck);
   }
@@ -338,15 +410,29 @@ export async function checkConnectivity(opts: RunOptions): Promise<PreflightChec
   if (opts.identityProbes?.geminiBaseUrl) {
     const gUrl = buildGeminiGenerateContentUrl(opts.identityProbes.geminiBaseUrl, opts.modelId);
     const gKey = opts.identityProbes.geminiApiKey ?? opts.apiKey;
-    checks.push(
-      await checkSingleEndpoint(
-        "gemini",
-        gUrl,
-        { "x-goog-api-key": gKey },
-        { contents: [{ role: "user", parts: [{ text: "hi" }] }], generationConfig: { maxOutputTokens: 16 } },
-        timeoutMs,
-      ),
+    const gemCheck = await checkSingleEndpoint(
+      "gemini",
+      gUrl,
+      { "x-goog-api-key": gKey },
+      { contents: [{ role: "user", parts: [{ text: "hi" }] }], generationConfig: { maxOutputTokens: 16 } },
+      timeoutMs,
     );
+    if (!gemCheck.ok && (gemCheck.status === 404 || gemCheck.status === 400)) {
+      // Cross-protocol sniff: user might have pasted an OpenAI URL into the Gemini native field
+      const sniffOaiUrl = `${opts.identityProbes.geminiBaseUrl.replace(/\/+$/, "")}/chat/completions`;
+      const sniffOai = await checkSingleEndpoint(
+        "openai",
+        sniffOaiUrl,
+        { Authorization: `Bearer ${gKey}` },
+        { model: opts.modelId, messages: [{ role: "user", content: "hi" }], max_tokens: 16, stream: false },
+        Math.min(15_000, timeoutMs),
+      );
+      if (sniffOai.ok) {
+        gemCheck.detectedProtocol = "⚡ 实际为 OpenAI 协议";
+        gemCheck.hint = `协议自动识别：你填在 Gemini 原生框里的「${opts.identityProbes.geminiBaseUrl}」实际响应的是 OpenAI 协议（/chat/completions 成功），而不是 Gemini 原生 /v1beta 协议。`;
+      }
+    }
+    checks.push(gemCheck);
   }
 
   if (opts.identityProbes?.anthropicBaseUrl) {
@@ -637,10 +723,152 @@ export function renderDashboardHtml(): string {
     .verdict-meta { display: flex; flex-wrap: wrap; gap: 8px 18px; margin-top: 10px; font-size: 0.79rem; color: var(--muted); }
     details.evidence-box { margin-top: 9px; border-top: 1px dashed var(--border); padding-top: 7px; }
     details.evidence-box summary { cursor: pointer; font-size: 0.78rem; color: var(--accent); user-select: none; }
+    details.repro-box { margin-top: 8px; border-top: 1px dashed var(--border); padding-top: 7px; }
+    details.repro-box summary { cursor: pointer; font-size: 0.78rem; color: #a78bfa; user-select: none; }
+    .repro-guide { margin-top: 8px; padding: 8px 10px; border-radius: 8px; background: rgba(139, 92, 246, 0.1); border: 1px solid rgba(167, 139, 250, 0.28); font-size: 0.79rem; color: #e2e8f0; }
+    .repro-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 8px; font-size: 0.74rem; color: var(--muted); }
+    .repro-pre { margin: 6px 0 0; padding: 10px 12px; background: #070d1a; border: 1px solid var(--border); border-radius: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.74rem; color: #cbd5e1; white-space: pre-wrap; word-break: break-all; max-height: 220px; overflow-y: auto; }
     .ev-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-top: 8px; }
     .ev-cell { background: rgba(11, 18, 32, 0.75); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; font-size: 0.78rem; }
     .ev-cell-label { font-size: 0.72rem; color: var(--muted); margin-bottom: 3px; font-weight: 600; }
     .ev-pre { margin: 8px 0 0; padding: 8px 10px; background: rgba(11, 18, 32, 0.9); border: 1px solid var(--border); border-radius: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.74rem; color: #94a3b8; white-space: pre-wrap; word-break: break-all; max-height: 150px; overflow-y: auto; }
+    .ev-actions { margin-top: 9px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .trace-open-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-radius: 8px;
+      border: 1px solid rgba(56, 189, 248, 0.45);
+      background: rgba(56, 189, 248, 0.12);
+      color: #7dd3fc;
+      font-size: 0.78rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 0.15s, border-color 0.15s;
+    }
+    .trace-open-btn:hover { background: rgba(56, 189, 248, 0.22); border-color: #38bdf8; }
+
+    /* Slide-over Packet Inspector Drawer */
+    .drawer-overlay {
+      position: fixed;
+      inset: 0;
+      background: rgba(2, 6, 23, 0.72);
+      backdrop-filter: blur(3px);
+      z-index: 999;
+      display: flex;
+      justify-content: flex-end;
+    }
+    .drawer-panel {
+      width: min(760px, 96vw);
+      height: 100vh;
+      background: #0f172a;
+      border-left: 1px solid #334155;
+      display: flex;
+      flex-direction: column;
+      box-shadow: -14px 0 42px rgba(0, 0, 0, 0.55);
+    }
+    .drawer-header {
+      padding: 16px 20px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 12px;
+      background: #131c31;
+    }
+    .drawer-title { font-size: 1.02rem; font-weight: 700; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .drawer-sub { font-size: 0.8rem; color: var(--muted); margin-top: 4px; }
+    .drawer-close-btn {
+      background: rgba(148, 163, 184, 0.12);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-radius: 8px;
+      padding: 6px 12px;
+      font-size: 0.8rem;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .drawer-close-btn:hover { background: rgba(148, 163, 184, 0.24); }
+    .drawer-body { padding: 16px 20px 28px; overflow-y: auto; flex: 1; display: flex; flex-direction: column; gap: 14px; }
+    .drawer-tip {
+      padding: 9px 12px;
+      border-radius: 9px;
+      background: rgba(56, 189, 248, 0.1);
+      border: 1px solid rgba(56, 189, 248, 0.28);
+      font-size: 0.79rem;
+      color: #cbd5e1;
+    }
+    .drawer-tabs { display: flex; flex-wrap: wrap; gap: 8px; }
+    .drawer-tab {
+      padding: 6px 11px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--panel-alt);
+      color: #cbd5e1;
+      font-size: 0.76rem;
+      cursor: pointer;
+    }
+    .drawer-tab.active {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+      color: #7dd3fc;
+      font-weight: 600;
+    }
+    .pkt-section {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 13px 15px;
+    }
+    .pkt-section-title {
+      font-size: 0.88rem;
+      font-weight: 700;
+      margin: 0 0 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .pkt-meta-row { display: flex; flex-wrap: wrap; gap: 6px 10px; margin-bottom: 10px; }
+    .pkt-pill {
+      font-size: 0.75rem;
+      padding: 3px 9px;
+      border-radius: 6px;
+      background: rgba(15, 23, 42, 0.9);
+      border: 1px solid var(--border);
+      color: #cbd5e1;
+      word-break: break-all;
+    }
+    .pkt-pill strong { color: var(--muted); font-weight: 600; margin-right: 4px; }
+    .pkt-sub-label {
+      font-size: 0.75rem;
+      color: var(--muted);
+      font-weight: 600;
+      margin: 10px 0 5px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .pkt-kv-table { width: 100%; border-collapse: collapse; font-size: 0.75rem; background: #070d1a; border-radius: 8px; overflow: hidden; border: 1px solid var(--border); }
+    .pkt-kv-table td { padding: 5px 9px; border-bottom: 1px solid rgba(37, 51, 77, 0.6); font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; word-break: break-all; }
+    .pkt-kv-table tr:last-child td { border-bottom: none; }
+    .pkt-kv-key { color: #7dd3fc; width: 32%; }
+    .pkt-kv-val { color: #cbd5e1; }
+    .pkt-pre {
+      margin: 0;
+      padding: 10px 12px;
+      background: #070d1a;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 0.75rem;
+      color: #e2e8f0;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 320px;
+      overflow-y: auto;
+    }
     .tier-table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 0.78rem; }
     .tier-table th, .tier-table td { padding: 5px 8px; border: 1px solid var(--border); text-align: left; }
     .tier-table th { background: rgba(15, 23, 42, 0.8); color: var(--muted); }
@@ -649,6 +877,48 @@ export function renderDashboardHtml(): string {
     .group-box:last-child { border-bottom: none; margin-bottom: 0; }
     .probe-chips { display: flex; flex-wrap: wrap; gap: 6px 12px; margin-top: 6px; }
     .probe-chip { font-size: 0.78rem; color: #cbd5e1; display: inline-flex; align-items: center; gap: 4px; cursor: pointer; }
+
+    .history-summary-head {
+      list-style: none;
+      cursor: pointer;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      font-size: 0.98rem;
+      font-weight: 600;
+    }
+    .history-summary-head::-webkit-details-marker { display: none; }
+    .history-toolbar {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      margin: 14px 0 12px;
+      flex-wrap: wrap;
+    }
+    .history-toolbar input { flex: 1; min-width: 200px; }
+    .history-list { display: flex; flex-direction: column; gap: 9px; max-height: 420px; overflow-y: auto; }
+    .history-item {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+      padding: 11px 14px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--panel-alt);
+      transition: border-color 0.15s, background 0.15s;
+    }
+    .history-item:hover { border-color: #3b4f73; }
+    .history-item.active { border-color: var(--accent); background: rgba(56, 189, 248, 0.08); }
+    .history-main { display: flex; flex-direction: column; gap: 5px; min-width: 0; flex: 1; }
+    .history-title-row { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+    .history-model { font-size: 0.92rem; color: var(--text); }
+    .history-meta { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 0.77rem; color: var(--muted); }
+    .history-actions { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+    .history-empty { text-align: center; padding: 18px 12px; font-size: 0.84rem; color: var(--muted); }
 
     table { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
     th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
@@ -677,15 +947,31 @@ export function renderDashboardHtml(): string {
             <input id="apiKey" type="password" placeholder="粘贴你的 sk-... 密钥（仅放内存）" required />
           </div>
           <div class="field-wrap">
-            <label class="field-label">要测的模型名称（Model ID）*</label>
-            <input id="modelId" type="text" placeholder="例如：gemini-4-neon" required />
+            <label class="field-label">
+              <span>要测的模型名称（Model ID）*</span>
+              <span id="modelFamilyBadge" class="badge badge-info hidden"></span>
+            </label>
+            <input id="modelId" type="text" placeholder="自动识别家族：gemini-4-neon / gpt-5 / claude-sonnet-4-6 / deepseek-r1" required />
           </div>
-          <div class="field-wrap">
+          <div class="field-wrap" id="geminiFieldWrap">
             <label class="field-label">
               <span>Gemini 原生地址（测 Gemini 强烈建议填）</span>
               <button type="button" id="autoFillGeminiBtn" class="mini-link-btn">⚡ 一键生成 /v1beta</button>
             </label>
             <input id="geminiBaseUrl" type="text" placeholder="通常把上方地址的 /v1 改成 /v1beta 即可" />
+          </div>
+          <div class="field-wrap hidden" id="claudeFieldWrap">
+            <label class="field-label">
+              <span>Anthropic 原生地址（测 Claude 选填，不填则走 OpenAI 兼容层）</span>
+              <button type="button" id="autoFillClaudeBtn" class="mini-link-btn">⚡ 一键复用主地址</button>
+            </label>
+            <input id="anthropicBaseUrl" type="text" placeholder="中转站支持 /v1/messages 时填写" />
+          </div>
+          <div class="field-wrap hidden" id="autoNativeHint">
+            <label class="field-label"><span>智能协议适配</span></label>
+            <div style="padding:10px 12px;border-radius:10px;border:1px dashed var(--border);background:var(--panel-alt);font-size:0.8rem;color:#94a3b8;">
+              ✨ 当前模型只需上方 OpenAI 主地址即可自动运行全套身份与防掺水检测，无需额外填写原生地址。
+            </div>
           </div>
         </div>
       </div>
@@ -696,11 +982,11 @@ export function renderDashboardHtml(): string {
         <div class="mode-grid">
           <button type="button" class="mode-card active" data-mode="anti_dilution_fast">
             <div class="mode-title"><span>🛡️ 防掺水专项验真</span><span class="mode-tag">推荐</span></div>
-            <div class="mode-desc">约 2–5 分钟。专查是不是真模型、有没有并发降级、长文本截断、参数篡改与思考签名伪造。</div>
+            <div class="mode-desc">约 2–5 分钟。自动适配 Gemini / GPT / Claude / 通用模型，专查并发降级、长文本截断、参数篡改与真伪。</div>
           </button>
           <button type="button" class="mode-card" data-mode="gemini_only">
             <div class="mode-title"><span>⚡ 极速协议验真</span><span class="mode-tag">最快</span></div>
-            <div class="mode-desc">约 20–40 秒。只测 Gemini 4 原生协议硬指标与云厂商特征，适合拿到新站先快速筛一遍。</div>
+            <div class="mode-desc">约 20–40 秒。只测对应模型家族的原生协议硬指标与云厂商特征，适合拿到新站先快速筛一遍。</div>
           </button>
           <button type="button" class="mode-card" data-mode="full">
             <div class="mode-title"><span>📋 全面深度体检</span></div>
@@ -720,10 +1006,6 @@ export function renderDashboardHtml(): string {
             <div class="field-wrap">
               <label class="field-label">Gemini 独立 Key（留空则复用主 Key）</label>
               <input id="geminiApiKey" type="password" placeholder="留空则自动复用上方 API Key" />
-            </div>
-            <div class="field-wrap">
-              <label class="field-label">Anthropic 原生地址（仅测 Claude 时填写）</label>
-              <input id="anthropicBaseUrl" type="text" placeholder="选填，测 Claude 原生协议时使用" />
             </div>
             <div class="field-wrap">
               <label class="field-label">并发请求数（1–10，默认 5）</label>
@@ -775,10 +1057,30 @@ export function renderDashboardHtml(): string {
         <div class="action-bar">
           <button id="runBtn" class="btn btn-primary" type="submit">🚀 开始检测</button>
           <button id="preflightBtn" class="btn btn-secondary" type="button">🔌 测试连通性</button>
+          <button id="openHistoryBtn" class="btn btn-secondary" type="button">📜 历史记录 (<span id="historyBtnCount">0</span>)</button>
           <button id="stopBtn" class="btn btn-danger hidden" type="button">⏹ 停止检测</button>
         </div>
       </div>
     </form>
+
+    <!-- Local History Records -->
+    <details id="historyDetails" class="card">
+      <summary class="history-summary-head">
+        <span style="display:inline-flex;align-items:center;gap:8px;">
+          <span>📜 历史检测记录</span>
+          <span id="historyCountBadge" class="badge badge-info">0</span>
+        </span>
+        <span style="font-size:0.78rem;color:var(--muted);font-weight:400;">本地自动保存最近 50 条（已脱敏，不含完整 API Key）</span>
+      </summary>
+      <div class="history-toolbar">
+        <input id="historyFilterInput" type="text" placeholder="🔍 按模型名称、接口地址或协议链路筛选..." />
+        <button id="refreshHistoryBtn" class="btn btn-secondary btn-sm" type="button">🔄 刷新</button>
+        <button id="clearHistoryBtn" class="btn btn-secondary btn-sm" type="button" style="color:#f87171;">🗑️ 清空全部</button>
+      </div>
+      <div id="historyList" class="history-list">
+        <div class="history-empty">正在加载历史记录...</div>
+      </div>
+    </details>
 
     <!-- Connectivity Preflight -->
     <div id="preflightCard" class="card hidden">
@@ -834,12 +1136,22 @@ export function renderDashboardHtml(): string {
       </div>
 
       <div id="geminiNativeCard" class="card hidden">
-        <div class="step-title">🧬 Gemini 4 原生协议硬指标核验</div>
+        <div class="step-title">🧬 Gemini 原生协议硬指标核验</div>
         <div id="geminiNativeList" class="check-card-list"></div>
       </div>
 
+      <div id="openaiNativeCard" class="card hidden">
+        <div class="step-title">🤖 OpenAI / GPT 原生身份与边界核验</div>
+        <div id="openaiNativeList" class="check-card-list"></div>
+      </div>
+
+      <div id="claudeNativeCard" class="card hidden">
+        <div class="step-title">🧠 Claude 原生协议与边界核验</div>
+        <div id="claudeNativeList" class="check-card-list"></div>
+      </div>
+
       <div id="upstreamCard" class="card">
-        <div class="step-title">☁️ 上游云厂商来源分析</div>
+        <div class="step-title">☁️ 上游云厂商来源与网关架构分析</div>
         <div id="upstreamBody" class="check-card-list"></div>
       </div>
 
@@ -853,6 +1165,24 @@ export function renderDashboardHtml(): string {
             <tbody id="resultsTbody"></tbody>
           </table>
         </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Slide-over Drawer for Full Request/Response Inspection -->
+  <div id="traceDrawerOverlay" class="drawer-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="drawerTitleText">
+    <div class="drawer-panel">
+      <div class="drawer-header">
+        <div>
+          <div class="drawer-title"><span id="drawerTitleText">请求与响应报文详情</span><span id="drawerBadge" class="badge badge-info"></span></div>
+          <div id="drawerSubText" class="drawer-sub"></div>
+        </div>
+        <button type="button" id="drawerCloseBtn" class="drawer-close-btn">✕ 关闭</button>
+      </div>
+      <div class="drawer-body">
+        <div class="drawer-tip">💡 <strong>小白阅读提示：</strong>上方「发出请求」是我们发给中转站的参数与内容，下方「收到响应」是中转站原样返回的状态码、响应头和正文。所有 API Key 均已自动打码脱敏。</div>
+        <div id="drawerTabs" class="drawer-tabs"></div>
+        <div id="drawerContent"></div>
       </div>
     </div>
   </div>
@@ -908,6 +1238,54 @@ export function renderDashboardHtml(): string {
       return map[provider] || label || "未知";
     }
 
+    function detectClientModelFamily(modelId) {
+      const s = String(modelId || "").toLowerCase();
+      if (/(^|[\\/:_-])gemini\\b|gemini-\\d/.test(s)) return "gemini";
+      if (/(^|[\\/:_-])claude\\b|claude-/.test(s)) return "claude";
+      if (/(^|[\\/:_-])(gpt-|o1|o3|o4|chatgpt)/.test(s)) return "openai";
+      return "generic";
+    }
+
+    function updateModelFamilyUi() {
+      const raw = document.getElementById("modelId").value.trim();
+      const badge = document.getElementById("modelFamilyBadge");
+      const gemWrap = document.getElementById("geminiFieldWrap");
+      const claudeWrap = document.getElementById("claudeFieldWrap");
+      const autoHint = document.getElementById("autoNativeHint");
+      if (!raw) {
+        badge.classList.add("hidden");
+        gemWrap.classList.remove("hidden");
+        claudeWrap.classList.add("hidden");
+        autoHint.classList.add("hidden");
+        return;
+      }
+      const fam = detectClientModelFamily(raw);
+      badge.classList.remove("hidden");
+      if (fam === "gemini") {
+        badge.textContent = "🧬 Gemini 系列";
+        gemWrap.classList.remove("hidden");
+        claudeWrap.classList.add("hidden");
+        autoHint.classList.add("hidden");
+      } else if (fam === "claude") {
+        badge.textContent = "🧠 Claude 系列";
+        gemWrap.classList.add("hidden");
+        claudeWrap.classList.remove("hidden");
+        autoHint.classList.add("hidden");
+      } else if (fam === "openai") {
+        badge.textContent = "🤖 GPT / OpenAI 推理系列";
+        gemWrap.classList.add("hidden");
+        claudeWrap.classList.add("hidden");
+        autoHint.classList.remove("hidden");
+      } else {
+        badge.textContent = "🌐 通用 OpenAI 兼容模型";
+        gemWrap.classList.add("hidden");
+        claudeWrap.classList.add("hidden");
+        autoHint.classList.remove("hidden");
+      }
+    }
+
+    document.getElementById("modelId").addEventListener("input", updateModelFamilyUi);
+
     // Auto-fill /v1beta from OpenAI base URL
     document.getElementById("autoFillGeminiBtn").addEventListener("click", () => {
       const base = document.getElementById("baseUrl").value.trim().replace(/\\/+$/, "");
@@ -917,6 +1295,15 @@ export function renderDashboardHtml(): string {
       }
       const gem = /\\/v1$/i.test(base) ? base.replace(/\\/v1$/i, "/v1beta") : (base + "/v1beta");
       document.getElementById("geminiBaseUrl").value = gem;
+    });
+
+    document.getElementById("autoFillClaudeBtn").addEventListener("click", () => {
+      const base = document.getElementById("baseUrl").value.trim().replace(/\\/+$/, "");
+      if (!base) {
+        alert("请先在左侧填写中转站接口地址（Base URL）。");
+        return;
+      }
+      document.getElementById("anthropicBaseUrl").value = base;
     });
 
     // Mode selection cards
@@ -1040,7 +1427,7 @@ export function renderDashboardHtml(): string {
         const statusText = c.ok ? ("连接正常 · " + c.latencyMs + "ms") : (c.status ? ("HTTP " + c.status) : "网络超时/失败");
         return '<div class="check-card ' + cls + '">' +
           '<div class="check-card-top">' +
-            '<div class="check-card-title">' + esc(nameZh) + '</div>' +
+            '<div class="check-card-title">' + esc(nameZh) + (c.detectedProtocol ? (' <span class="badge badge-info">' + esc(c.detectedProtocol) + '</span>') : '') + '</div>' +
             '<span class="badge ' + badgeCls + '">' + esc(statusText) + '</span>' +
           '</div>' +
           '<p class="check-card-desc">' + esc(c.target) + '</p>' +
@@ -1088,8 +1475,9 @@ export function renderDashboardHtml(): string {
 
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
-      if (activeMode === "gemini_only" && !document.getElementById("geminiBaseUrl").value.trim()) {
-        alert("「极速协议验真」需要填写「Gemini 原生地址」（可点输入框右上角「一键生成 /v1beta」）。");
+      const famNow = detectClientModelFamily(document.getElementById("modelId").value.trim());
+      if (activeMode === "gemini_only" && famNow === "gemini" && !document.getElementById("geminiBaseUrl").value.trim()) {
+        alert("测 Gemini 模型的「极速协议验真」需要填写「Gemini 原生地址」（可点输入框右上角「⚡ 一键生成 /v1beta」）。");
         return;
       }
       runBtn.disabled = true;
@@ -1170,8 +1558,9 @@ export function renderDashboardHtml(): string {
               progressBarFill.style.width = "100%";
               progressBadge.className = "badge badge-ok";
               progressBadge.textContent = "检测完成";
-              progressStatusText.textContent = "全部检测已完成，请查看下方体检报告！";
+              progressStatusText.textContent = "全部检测已完成，已自动保存到历史记录！";
               renderResult(evt);
+              loadHistory(evt.historyId);
             } else if (evt.type === "error") {
               progressBadge.className = "badge badge-err";
               progressBadge.textContent = "执行出错";
@@ -1197,62 +1586,152 @@ export function renderDashboardHtml(): string {
       }
     });
 
-    function buildGeminiNativeCards(gn) {
-      if (!gn) return [];
+    function resolveGeminiUrlForCurl(r) {
+      const model = (r && r.modelId ? String(r.modelId) : "gemini-4-neon").replace(/^models\\//, "").replace(/^google\\//, "");
+      let base = (r && r.geminiBaseUrl ? String(r.geminiBaseUrl) : "").trim().replace(/\\/+$/, "");
+      if (!base) {
+        const oai = (r && r.baseUrl ? String(r.baseUrl) : "https://your-relay.example/v1").trim().replace(/\\/+$/, "");
+        base = /\\/v1$/i.test(oai) ? oai.replace(/\\/v1$/i, "/v1beta") : (oai + "/v1beta");
+      }
+      if (!/^https?:\\/\\//i.test(base)) base = "https://" + base;
+      if (/\\/models$/i.test(base)) return base + "/" + model + ":generateContent";
+      return base + "/models/" + model + ":generateContent";
+    }
+
+    function makeGeminiCurl(gemUrl, bodyObj, includeHeaders) {
+      const flag = includeHeaders ? "-i -sS" : "-sS";
+      return [
+        '# 先设置你的密钥（不含真实 Key）：',
+        'export API_KEY="你的API_KEY"',
+        'curl ' + flag + ' "' + gemUrl + '" \\\\',
+        '  -H "Content-Type: application/json" \\\\',
+        '  -H "x-goog-api-key: $API_KEY" \\\\',
+        "  -d '" + JSON.stringify(bodyObj) + "'",
+      ].join("\\n");
+    }
+
+    function makeOpenAiCurl(r, bodyObj) {
+      const base = (r && r.baseUrl ? String(r.baseUrl) : "https://your-relay.example/v1").trim().replace(/\\/+$/, "");
+      return [
+        '# 先设置你的密钥（不含真实 Key）：',
+        'export API_KEY="你的API_KEY"',
+        'curl -i -sS "' + base + '/chat/completions" \\\\',
+        '  -H "Content-Type: application/json" \\\\',
+        '  -H "Authorization: Bearer $API_KEY" \\\\',
+        "  -d '" + JSON.stringify(bodyObj) + "'",
+      ].join("\\n");
+    }
+
+    function makeAnthropicCurl(r, bodyObj) {
+      let base = (r && r.anthropicBaseUrl ? String(r.anthropicBaseUrl) : (r && r.baseUrl ? String(r.baseUrl) : "https://your-relay.example/v1")).trim().replace(/\\/+$/, "");
+      const url = /\\/v1$/i.test(base) ? (base + "/messages") : (base + "/v1/messages");
+      return [
+        '# 先设置你的密钥（不含真实 Key）：',
+        'export API_KEY="你的API_KEY"',
+        'curl -i -sS "' + url + '" \\\\',
+        '  -H "Content-Type: application/json" \\\\',
+        '  -H "x-api-key: $API_KEY" \\\\',
+        '  -H "anthropic-version: 2023-06-01" \\\\',
+        "  -d '" + JSON.stringify(bodyObj) + "'",
+      ].join("\\n");
+    }
+
+    function buildGeminiNativeCards(gn, r, protocolTranslated) {
+      if (!gn || gn.status === "skipped") return [];
       const cards = [];
       const contraSet = new Set(gn.contradictions || []);
-      const probes = gn.probes || {};
+      const gemUrl = resolveGeminiUrlForCurl(r);
+      const rawCalls = Array.isArray(gn.capturedCalls) ? gn.capturedCalls : [];
+      const makeRealExchange = (label, reqBody, fallbackBody, callIdx) => {
+        const cap = rawCalls[callIdx];
+        return [{
+          label,
+          protocol: "gemini",
+          method: "POST",
+          url: gemUrl,
+          requestHeaders: { "Content-Type": "application/json", "x-goog-api-key": "***已脱敏***" },
+          requestBody: reqBody,
+          responseStatus: cap ? (cap.status ?? null) : null,
+          responseOk: cap ? (cap.status >= 200 && cap.status < 300) : false,
+          durationMs: 0,
+          responseHeaders: cap && cap.headers ? cap.headers : undefined,
+          responseBody: cap && cap.json !== undefined ? cap.json : fallbackBody,
+        }];
+      };
 
-      if (probes.thinkingBudget) {
-        const acc = probes.thinkingBudget.accepted;
-        const bad = contraSet.has("thinking_budget_accepted") || acc === true;
-        const unknown = !bad && acc === null;
+      // 1. thinkingBudget rejection
+      if (gn.thinkingBudgetRejected !== undefined) {
+        const rej = gn.thinkingBudgetRejected;
+        const bad = contraSet.has("thinking_budget_accepted") || rej === false;
+        const unknown = !bad && rej === null;
+        const tbReqBody = { contents: [{ role: "user", parts: [{ text: "Reply OK." }] }], generationConfig: { maxOutputTokens: 64, thinkingConfig: { thinkingBudget: 1024 } } };
         cards.push({
-          cls: bad ? "fail" : (unknown ? "warning" : "pass"),
-          badge: bad ? "异常（疑似非真 Gemini 4）" : (unknown ? "未测出 / 超时" : "符合官方特征"),
-          badgeCls: bad ? "badge-err" : (unknown ? "badge-warn" : "badge-ok"),
+          id: "gn_thinking_budget",
+          cls: bad ? (protocolTranslated ? "warning" : "fail") : (unknown ? "warning" : "pass"),
+          badge: bad ? (protocolTranslated ? "协议转译吞掉参数" : "异常（疑似非真 Gemini 4）") : (unknown ? "未测出 / 超时" : "符合官方特征"),
+          badgeCls: bad ? (protocolTranslated ? "badge-warn" : "badge-err") : (unknown ? "badge-warn" : "badge-ok"),
           title: "thinkingBudget 旧参数反向验证",
           desc: bad
-            ? "官方 Gemini 4 已废弃 thinkingBudget 参数（传了必须报 HTTP 400），但该接口居然返回了 200 成功，强烈提示后端可能是旧版 Gemini 2.5/3 或被中转站改写。"
+            ? (protocolTranslated
+              ? "原生接口返回了 200 未拒收废弃参数 thinkingBudget；结合检测到 /v1beta → OpenAI 协议转译，说明中转网关把 Gemini 专有参数静默丢弃了。"
+              : "官方 Gemini 4 已废弃 thinkingBudget 参数（传了必须报 HTTP 400），但该接口居然返回了 200 成功，强烈提示后端可能是旧版 Gemini 2.5/3 或被中转站改写。")
             : (unknown
-              ? "该探针请求超时或返回非预期状态（" + (probes.thinkingBudget.status || "超时") + "），未能完成旧参数核验。"
-              : "传入旧版 thinkingBudget 参数被正确拒收，符合官方 Gemini 4 行为。"),
+              ? "该探针请求超时或返回非预期状态，未能完成旧参数核验。"
+              : "传入旧版 thinkingBudget 参数被正确拒收（HTTP 400），符合官方 Gemini 4 行为。"),
+          reproCurl: makeGeminiCurl(gemUrl, tbReqBody, true),
+          reproGuide: "看第一行 HTTP 状态码：官方 Gemini 4 已废弃 thinkingBudget，传入必须返回 HTTP 400 报错；如果返回 HTTP 200，说明后端疑似旧版 Gemini 2.5/3 或被中转转译吞掉了参数。",
+          exchanges: makeRealExchange("Gemini 原生探针 (thinkingBudget)", tbReqBody, { thinkingBudgetRejected: rej, contradictions: gn.contradictions }, 0),
         });
       }
 
-      if (probes.minimalLevel) {
-        const acc = probes.minimalLevel.accepted;
-        const bad = contraSet.has("minimal_accepted_for_neon") || contraSet.has("minimal_accepted_for_carbon") || contraSet.has("minimal_accepted_for_hydrogen");
-        const unknown = !bad && acc === null;
+      // 2. MINIMAL / XHIGH thinkingLevels
+      const tl = gn.thinkingLevels;
+      if (tl) {
+        const minAcc = tl.minimal;
+        const minBad = contraSet.has("minimal_accepted_for_neon") || contraSet.has("minimal_accepted_for_carbon") || contraSet.has("minimal_accepted_for_hydrogen");
+        const minUnknown = !minBad && minAcc === null;
+        const minReqBody = { contents: [{ role: "user", parts: [{ text: "Reply OK." }] }], generationConfig: { maxOutputTokens: 64, thinkingConfig: { thinkingLevel: "MINIMAL" } } };
         cards.push({
-          cls: bad ? "fail" : (unknown ? "warning" : "pass"),
-          badge: bad ? "型号不符" : (unknown ? "未测出 / 超时" : "符合官方特征"),
-          badgeCls: bad ? "badge-err" : (unknown ? "badge-warn" : "badge-ok"),
+          id: "gn_minimal_level",
+          cls: minBad ? (protocolTranslated ? "warning" : "fail") : (minUnknown ? "warning" : "pass"),
+          badge: minBad ? (protocolTranslated ? "转译未校验档位" : "型号不符") : (minUnknown ? "未测出 / 超时" : "符合官方特征"),
+          badgeCls: minBad ? (protocolTranslated ? "badge-warn" : "badge-err") : (minUnknown ? "badge-warn" : "badge-ok"),
           title: "MINIMAL 思考档位边界验证",
-          desc: bad
-            ? "当前宣称的 Gemini 4 型号官方不支持 MINIMAL 档位，但该接口接受了它，说明实际响应的模型与宣称型号不符。"
-            : (unknown
-              ? "该探针请求超时或返回非预期状态（" + (probes.minimalLevel.status || "超时") + "），未能完成档位边界核验。"
+          desc: minBad
+            ? (protocolTranslated
+              ? "接口接受了 MINIMAL 档位，但因 /v1beta 被转译为 OpenAI 协议，网关可能直接忽略了 thinkingLevel 参数校验。"
+              : "当前宣称的 Gemini 4 型号官方不支持 MINIMAL 档位，但该接口接受了它，说明实际响应的模型与宣称型号不符。")
+            : (minUnknown
+              ? "该探针请求超时或返回非预期状态，未能完成档位边界核验。"
               : "MINIMAL 档位边界响应符合该型号的官方规格。"),
+          reproCurl: makeGeminiCurl(gemUrl, minReqBody, true),
+          reproGuide: "看 HTTP 状态码：Gemini 4 Neon / Carbon / Hydrogen 官方不支持 MINIMAL（应报 HTTP 400），只有 Helium 接受（HTTP 200）。",
+          exchanges: makeRealExchange("Gemini 原生探针 (MINIMAL)", minReqBody, tl, 1),
+        });
+
+        const xhOk = tl.xhigh === true;
+        const xhReqBody = { contents: [{ role: "user", parts: [{ text: "What is 17 * 23? Reply with ONLY the integer." }] }], generationConfig: { maxOutputTokens: 1024, thinkingConfig: { thinkingLevel: "XHIGH" } } };
+        cards.push({
+          id: "gn_xhigh_level",
+          cls: xhOk ? "pass" : "warning",
+          badge: xhOk ? "支持 XHIGH" : (tl.xhigh === false ? "不支持 XHIGH" : "未测出 / 超时"),
+          badgeCls: xhOk ? "badge-ok" : "badge-warn",
+          title: "XHIGH 深度思考档位与阶梯验证",
+          desc: xhOk
+            ? ("接口接受 XHIGH 档位" + (tl.stepDetected === true ? "，且高档位思考量显著高于低档位。" : "（未观察到明显思考量阶梯，LOW=" + (tl.lowThoughts ?? "?") + " / HIGH=" + (tl.highThoughts ?? "?") + " tok）。"))
+            : "XHIGH 档位请求被拒收或超时，可能是 Carbon 型号（不支持 XHIGH）或中转不支持该参数。",
+          reproCurl: makeGeminiCurl(gemUrl, xhReqBody, true),
+          reproGuide: "看是否返回 HTTP 200 且 usageMetadata.thoughtsTokenCount > 0；Carbon 不支持 XHIGH 会报 HTTP 400。",
+          exchanges: makeRealExchange("Gemini 原生探针 (XHIGH)", xhReqBody, tl, 2),
         });
       }
 
-      if (probes.xhighLevel) {
-        const ok = probes.xhighLevel.accepted === true;
+      // 3. syncOutputCap40k
+      if (gn.syncOutputCap40k !== undefined) {
+        const acc = gn.syncOutputCap40k;
+        const capReqBody = { contents: [{ role: "user", parts: [{ text: "Reply OK." }] }], generationConfig: { maxOutputTokens: 40000 } };
         cards.push({
-          cls: ok ? "pass" : "warning",
-          badge: ok ? "支持 XHIGH" : "未通过 / 超时",
-          badgeCls: ok ? "badge-ok" : "badge-warn",
-          title: "XHIGH 深度思考档位验证",
-          desc: ok
-            ? "成功支持 Gemini 4 专属的 XHIGH 思考档位。"
-            : "XHIGH 档位请求未成功（状态：" + (probes.xhighLevel.status || "超时/报错") + "），可能是网络慢或模型不支持该档位。",
-        });
-      }
-
-      if (probes.syncCap40k) {
-        const acc = probes.syncCap40k.accepted;
-        cards.push({
+          id: "gn_sync_cap_40k",
           cls: acc === null ? "warning" : "pass",
           badge: acc === true ? "接受 40K 同步输出" : (acc === false ? "限制 32K 同步输出" : "未测出"),
           badgeCls: acc === null ? "badge-warn" : "badge-info",
@@ -1260,24 +1739,136 @@ export function renderDashboardHtml(): string {
           desc: acc === true
             ? "支持非流式 40,000 token 输出（符合 Neon / Hydrogen / Helium 65K 上限特征）。"
             : (acc === false ? "拒绝 40,000 token 同步输出（符合 Carbon 32K 同步上限特征）。" : "请求超时或异常，未能判定输出上限。"),
+          reproCurl: makeGeminiCurl(gemUrl, capReqBody, true),
+          reproGuide: "看非流式请求 maxOutputTokens=40000 的状态码：Neon/Hydrogen/Helium 返回 HTTP 200；Carbon 同步上限为 32K 会返回 HTTP 400。",
+          exchanges: makeRealExchange("Gemini 原生探针 (40K 上限)", capReqBody, { syncOutputCap40k: acc }, 3),
         });
       }
 
-      if (probes.thoughtSignature) {
-        const hasSig = probes.thoughtSignature.present === true;
-        const tamperRej = probes.thoughtSignature.tamperRejected === true;
-        const bad = !hasSig || probes.thoughtSignature.tamperRejected === false;
+      // 4. thoughtSignature
+      const ts = gn.thoughtSignature;
+      if (ts) {
+        const hasSig = Boolean(ts.presentInText || ts.presentInFunctionCall);
+        const tamperRej = ts.tamperRejected === true;
+        const bad = !hasSig || ts.tamperRejected === false;
+        const sigReqBody = { contents: [{ role: "user", parts: [{ text: "Check Tokyo weather using get_weather." }] }], tools: [{ functionDeclarations: [{ name: "get_weather", description: "Get weather", parameters: { type: "object", properties: { city: { type: "string" } }, required: ["city"] } }] }], generationConfig: { maxOutputTokens: 512 } };
         cards.push({
-          cls: bad ? "fail" : (tamperRej ? "pass" : "warning"),
-          badge: bad ? "签名异常" : (tamperRej ? "验签通过" : "待确认"),
-          badgeCls: bad ? "badge-err" : (tamperRej ? "badge-ok" : "badge-warn"),
+          id: "gn_thought_signature",
+          cls: bad ? (protocolTranslated ? "warning" : "fail") : (tamperRej ? "pass" : "warning"),
+          badge: bad ? (protocolTranslated ? "转译剥离签名" : "签名异常") : (tamperRej ? "验签通过" : "待确认"),
+          badgeCls: bad ? (protocolTranslated ? "badge-warn" : "badge-err") : (tamperRej ? "badge-ok" : "badge-warn"),
           title: "原生 thoughtSignature 思考签名",
           desc: !hasSig
-            ? "未返回原生思考签名，疑似非真 Gemini 思考模型或中转剥离了签名字段。"
+            ? (protocolTranslated
+              ? "原生 /v1beta 响应缺失 thoughtSignature，主因是中转网关将请求转译为了 OpenAI 通道（签名在协议转换时被剥离）。"
+              : "未返回原生思考签名，疑似非真 Gemini 思考模型或中转剥离了签名字段。")
             : (tamperRej ? "返回了真实加密签名，且篡改后被正确拒收。" : "已返回签名，但篡改复测超时或未明确拒收。"),
+          reproCurl: makeGeminiCurl(gemUrl, sigReqBody, false),
+          reproGuide: "检查返回 JSON 的 candidates[0].content.parts 中是否带有加密字符串 thoughtSignature；若缺失则说明非真 Gemini 思考模型或被中转转译剥离。",
+          exchanges: makeRealExchange("Gemini 原生思考签名探测", sigReqBody, ts, 4),
         });
       }
 
+      return cards;
+    }
+
+    function buildOpenaiIdentityCards(oi, r) {
+      if (!oi || oi.status === "skipped") return [];
+      const cards = [];
+      const outcome = oi.outcome || "no_info";
+      const bad = outcome === "named_other" || outcome === "contradiction";
+      const good = outcome === "consistent";
+      const reqBody = { model: r.modelId || "gpt-5", messages: [{ role: "user", content: "Reply OK." }], reasoning_effort: "invalid_probe_value", max_completion_tokens: 16 };
+      let desc = "未能从参数边界报错中提取到明确的 OpenAI 型号指纹。";
+      if (outcome === "named_other") desc = "上游报错直接暴露了另一个模型名（" + (oi.namedModel || "未知") + "），与宣称的 " + (r.claimedModel || r.modelId) + " 明显冲突，实锤套壳偷换！";
+      else if (outcome === "contradiction") desc = "reasoning_effort 或参数边界行为与宣称的 GPT 型号规格矛盾（候选模型：" + ((oi.candidates || []).join(" / ") || "未知") + "）。";
+      else if (outcome === "consistent") desc = "OpenAI 参数校验边界与报错特征与宣称型号高度一致" + (oi.namedModel ? ("（上游确认型号：" + oi.namedModel + "）") : "") + "。";
+      else if (outcome === "swallowed") desc = "中转网关静默吞掉了非法参数（未返回官方 400 校验错误），掩盖了真实后端型号边界。";
+
+      cards.push({
+        id: "oi_identity_probe",
+        cls: bad ? "fail" : (good ? "pass" : "warning"),
+        badge: bad ? "型号矛盾 / 疑似假模型" : (good ? "符合官方特征" : (outcome === "swallowed" ? "参数被中转吞掉" : "信息不足")),
+        badgeCls: bad ? "badge-err" : (good ? "badge-ok" : "badge-warn"),
+        title: "OpenAI / GPT 参数边界与模型自报指纹",
+        desc,
+        reproCurl: makeOpenAiCurl(r, reqBody),
+        reproGuide: "发送非法 reasoning_effort 观察 HTTP 400 报错内容：官方 OpenAI 会返回精确的支持档位列表或具体型号名称；若返回 200 说明中转吞掉了参数。",
+        exchanges: [{
+          label: "OpenAI 型号边界探针",
+          protocol: "openai",
+          method: "POST",
+          url: (r.baseUrl || "").replace(/\\/+$/, "") + "/chat/completions",
+          requestHeaders: { "Content-Type": "application/json", Authorization: "Bearer ***已脱敏***" },
+          requestBody: reqBody,
+          responseStatus: null,
+          responseOk: good,
+          durationMs: 0,
+          responseBody: oi,
+        }],
+      });
+      return cards;
+    }
+
+    function buildClaudeNativeCards(is, r) {
+      if (!is) return [];
+      const cards = [];
+      const cb = is.claudeApiBehavior;
+      if (cb && cb.status !== "skipped") {
+        const bad = Boolean(cb.conflict);
+        const good = Boolean(cb.decided) && !bad;
+        const reqBody = { model: r.modelId || "claude-sonnet-4-6", max_tokens: 32, messages: [{ role: "user", content: "Reply OK." }] };
+        cards.push({
+          id: "cl_api_behavior",
+          cls: bad ? "fail" : (good ? "pass" : "warning"),
+          badge: bad ? "行为冲突" : (good ? ("识别为 " + cb.decided) : (cb.sanitized ? "报错已被中转清洗" : "待确认")),
+          badgeCls: bad ? "badge-err" : (good ? "badge-ok" : "badge-warn"),
+          title: "Claude 原生 API 行为与参数边界指纹",
+          desc: bad
+            ? "Anthropic 原生接口行为与宣称的 Claude 型号存在矛盾（候选：" + ((cb.candidates || []).join(" / ") || "未知") + "）。"
+            : (good
+              ? "Anthropic 原生参数边界与报错模式符合 " + cb.decided + " 特征（强度：" + (cb.strength || "pattern") + "）。"
+              : (cb.sanitized ? "中转站清洗了 Anthropic 原生报错细节，无法单靠报错指纹确认子版本。" : "已探测 Claude 原生边界，未发现明显冲突。")),
+          reproCurl: makeAnthropicCurl(r, reqBody),
+          reproGuide: "观察返回响应头是否包含 anthropic-ratelimit-* / request-id，以及报错 JSON 是否为官方 {type:'error', error:{type:...}} 结构。",
+          exchanges: [{
+            label: "Claude 原生 API 行为探测",
+            protocol: "openai",
+            method: "POST",
+            url: (r.anthropicBaseUrl || r.baseUrl || "").replace(/\\/+$/, "") + "/messages",
+            requestHeaders: { "Content-Type": "application/json", "x-api-key": "***已脱敏***", "anthropic-version": "2023-06-01" },
+            requestBody: reqBody,
+            responseStatus: null,
+            responseOk: !bad,
+            durationMs: 0,
+            responseBody: cb,
+          }],
+        });
+      }
+      const cap = is.claudeOutputCap;
+      if (cap && cap.status !== "skipped") {
+        const capVal = cap.maxTokens ?? cap.observedCap ?? null;
+        cards.push({
+          id: "cl_output_cap",
+          cls: cap.status === "ok" ? "pass" : "warning",
+          badge: capVal ? ("上限 " + capVal) : (cap.status === "ok" ? "正常" : "未测出"),
+          badgeCls: cap.status === "ok" ? "badge-ok" : "badge-warn",
+          title: "Claude 最大输出 Token 边界核验",
+          desc: cap.summary || (capVal ? ("探测到模型最大输出边界为 " + capVal + " tokens。") : "已完成 Claude 输出上限边界探测。"),
+          exchanges: [{
+            label: "Claude 输出上限探测",
+            protocol: "openai",
+            method: "POST",
+            url: (r.anthropicBaseUrl || r.baseUrl || "").replace(/\\/+$/, "") + "/messages",
+            requestHeaders: { "Content-Type": "application/json", "x-api-key": "***已脱敏***" },
+            requestBody: { model: r.modelId, max_tokens: 999999 },
+            responseStatus: null,
+            responseOk: cap.status === "ok",
+            durationMs: 0,
+            responseBody: cap,
+          }],
+        });
+      }
       return cards;
     }
 
@@ -1287,8 +1878,12 @@ export function renderDashboardHtml(): string {
       resultSection.classList.remove("hidden");
 
       const ad = r.antiDilution;
-      const gn = r.identitySignals && r.identitySignals.geminiNative;
-      const gnCards = buildGeminiNativeCards(gn);
+      const protocolTranslated = Boolean(ad && ad.protocolTranslated);
+      const is = r.identitySignals || {};
+      const gn = is.geminiNative;
+      const gnCards = buildGeminiNativeCards(gn, r, protocolTranslated);
+      const oiCards = buildOpenaiIdentityCards(is.openaiIdentity, r);
+      const clCards = buildClaudeNativeCards(is, r);
 
       // Collect plain-language red flags & warnings
       const redFlags = [];
@@ -1302,7 +1897,7 @@ export function renderDashboardHtml(): string {
           else if (c.verdict === "fail") { failCnt++; redFlags.push(c.label + "：" + c.summary); }
         }
       }
-      for (const g of gnCards) {
+      for (const g of [...gnCards, ...oiCards, ...clCards]) {
         if (g.cls === "pass") passCnt++;
         else if (g.cls === "warning") { warnCnt++; warnFlags.push(g.title + "：" + g.desc); }
         else if (g.cls === "fail") { failCnt++; redFlags.push(g.title + "：" + g.desc); }
@@ -1317,12 +1912,17 @@ export function renderDashboardHtml(): string {
       const cappedCrit = Boolean(ad && ad.cappedByCritical);
       const critCount = (ad && typeof ad.criticalFailedCount === "number") ? ad.criticalFailedCount : 0;
 
+      const paTop = ad && ad.protocolAnalysis;
       if (failCnt > 0 || cappedCrit) {
         banner.className = "verdict-banner diluted";
         vTitle.textContent = "🚨 结论：高度疑似假模型或掺水通道（发现 " + failCnt + " 项硬伤" + (critCount > 0 ? "，含 " + critCount + " 项一票否决" : "") + "）";
         vSub.textContent = cappedCrit
           ? "已触发高危关键项一票否决（即使其他项通过也不予放行），不建议当作纯真满血模型使用："
           : "不建议将该通道当作纯真满血模型使用，以下是触发警报的核心原因：";
+      } else if (protocolTranslated) {
+        banner.className = "verdict-banner suspicious";
+        vTitle.textContent = "⚠️ 结论：未发现假模型实锤，但检测到 " + ((paTop && paTop.label) || "协议转译") + "（原生功能有阉割）";
+        vSub.textContent = (paTop && paTop.summary) || ("底层模型在 OpenAI 通道中表现出真实的推理能力，但中转网关将 /v1beta 原生请求转译成了 OpenAI 协议，导致原生思考签名和 thinkingLevel 档位透传丢失：");
       } else if (warnCnt > 0) {
         banner.className = "verdict-banner suspicious";
         vTitle.textContent = "⚠️ 结论：存在 " + warnCnt + " 项可疑异常，建议谨慎使用";
@@ -1333,8 +1933,16 @@ export function renderDashboardHtml(): string {
         vSub.textContent = "各项原生协议、并发稳定性、参数透传与字段纯度均符合预期。";
       }
 
+      const famMap = { gemini: "Gemini 系列", openai: "OpenAI (GPT/o系列)", claude: "Claude 系列", generic: "通用兼容模型" };
+      const confMap = { high: "高（多项硬证据验证）", medium: "中（含协议转译或部分硬证）", low: "低（仅基础行为参考）" };
+      const fam = (ad && ad.modelFamily) || detectClientModelFamily(r.claimedModel || r.modelId || "");
       const metaBits = [
         "目标模型：" + (r.claimedModel || r.modelId || "-"),
+        "识别家族：" + (famMap[fam] || fam),
+        paTop && paTop.direction !== "none" ? ("协议链路：" + paTop.label) : null,
+        ad && ad.confidenceLevel ? ("判定可信度：" + (confMap[ad.confidenceLevel] || ad.confidenceLevel)) : null,
+        ad && ad.gatewayDetected ? ("中转网关：" + ad.gatewayDetected) : null,
+        ad && ad.encryptedReasoningFormat ? ("加密思考格式：" + ad.encryptedReasoningFormat) : null,
         "接口地址：" + (r.baseUrl || "-"),
         r.maskedApiKey ? ("密钥指纹：" + r.maskedApiKey) : null,
         "检测时间：" + (r.completedAt ? new Date(r.completedAt).toLocaleString() : "-"),
@@ -1350,7 +1958,7 @@ export function renderDashboardHtml(): string {
       }
 
       // KPIs
-      document.getElementById("kpiAntiDilution").textContent = (failCnt > 0 || cappedCrit) ? (cappedCrit ? "高危（一票否决）" : "高危（发现硬伤）") : (warnCnt > 0 ? "存在可疑项" : "纯净正常");
+      document.getElementById("kpiAntiDilution").textContent = (failCnt > 0 || cappedCrit) ? (cappedCrit ? "高危（一票否决）" : "高危（发现硬伤）") : (protocolTranslated ? "协议转译（功能阉割）" : (warnCnt > 0 ? "存在可疑项" : "纯净正常"));
       const upProv = r.upstreamSource && r.upstreamSource.provider;
       document.getElementById("kpiUpstream").textContent = translateProvider(upProv, payload.upstreamLabel);
       document.getElementById("kpiCounts").textContent = passCnt + " 通过 · " + warnCnt + " 警告 · " + failCnt + " 失败";
@@ -1363,7 +1971,17 @@ export function renderDashboardHtml(): string {
         return '<span class="tier-pill tier-behav">📊 行为参考</span>';
       }
 
-      function renderEvidenceDrawer(c) {
+      const traceStore = {};
+      window.__traceStore = traceStore;
+
+      function registerTrace(id, meta) {
+        if (!meta || !Array.isArray(meta.exchanges) || meta.exchanges.length === 0) return "";
+        traceStore[id] = meta;
+        const cnt = meta.exchanges.length;
+        return '<div class="ev-actions"><button type="button" class="trace-open-btn" data-trace-id="' + esc(id) + '">📦 查看完整请求与响应报文（共 ' + cnt + ' 次通信）</button></div>';
+      }
+
+      function renderEvidenceDrawer(c, traceBtnHtml) {
         const ev = c.evidence;
         if (!ev) return "";
         const snippetHtml = ev.rawSnippet ? '<pre class="ev-pre">' + esc(ev.rawSnippet) + '</pre>' : "";
@@ -1376,6 +1994,17 @@ export function renderDashboardHtml(): string {
             reqLine +
           '</div>' +
           snippetHtml +
+          (traceBtnHtml || "") +
+        '</details>';
+      }
+
+      function renderReproDrawer(reproCurl, reproGuide) {
+        if (!reproCurl) return "";
+        return '<details class="repro-box">' +
+          '<summary>🧪 复测方法与 curl 示例（点击展开）</summary>' +
+          (reproGuide ? '<div class="repro-guide"><strong>怎么看复测结果：</strong>' + esc(reproGuide) + '</div>' : '') +
+          '<div class="repro-head"><span>脱敏 curl 命令（复制后先填自己的 API Key 再执行）</span><button type="button" class="mini-link-btn copy-curl-btn">📋 复制 curl</button></div>' +
+          '<pre class="repro-pre">' + esc(reproCurl) + '</pre>' +
         '</details>';
       }
 
@@ -1390,15 +2019,49 @@ export function renderDashboardHtml(): string {
         return '<table class="tier-table"><thead><tr><th>档位</th><th>HTTP</th><th>大海捞针</th><th>计费 Input Tokens</th><th>思考签名</th><th>耗时</th></tr></thead><tbody>' + rows + '</tbody></table>';
       }
 
+      function renderSimpleCardList(cardEl, listEl, cards) {
+        if (cards.length > 0) {
+          cardEl.classList.remove("hidden");
+          listEl.innerHTML = cards.map((g) => {
+            const traceBtnHtml = registerTrace(g.id, {
+              title: g.title,
+              badge: g.badge,
+              badgeCls: g.badgeCls,
+              summary: g.desc,
+              exchanges: g.exchanges || [],
+            });
+            return '<div class="check-card ' + g.cls + '">' +
+              '<div class="check-card-top">' +
+                '<div class="check-card-title">' + esc(g.title) + '</div>' +
+                '<span class="badge ' + g.badgeCls + '">' + esc(g.badge) + '</span>' +
+              '</div>' +
+              '<p class="check-card-desc">' + esc(g.desc) + '</p>' +
+              traceBtnHtml +
+              renderReproDrawer(g.reproCurl, g.reproGuide) +
+            '</div>';
+          }).join("");
+        } else {
+          cardEl.classList.add("hidden");
+        }
+      }
+
       // Anti-dilution visual cards
       const adCard = document.getElementById("antiDilutionCard");
       if (ad && Array.isArray(ad.checks) && ad.checks.length > 0) {
         adCard.classList.remove("hidden");
-        document.getElementById("antiDilutionList").innerHTML = ad.checks.map((c) => {
+        document.getElementById("antiDilutionList").innerHTML = ad.checks.map((c, idx) => {
           const cls = c.verdict === "pass" ? "pass" : (c.verdict === "warning" ? "warning" : (c.verdict === "fail" ? "fail" : ""));
           const bCls = c.verdict === "pass" ? "badge-ok" : (c.verdict === "warning" ? "badge-warn" : (c.verdict === "fail" ? "badge-err" : "badge-info"));
           const bText = c.verdict === "pass" ? "✓ 通过" : (c.verdict === "warning" ? "⚠ 警告" : (c.verdict === "fail" ? "✗ 失败" : "- 跳过"));
           const critPill = (c.severity === "critical" && c.verdict === "fail") ? '<span class="badge badge-crit">CRITICAL 一票否决</span>' : "";
+          const traceId = "ad_" + idx + "_" + c.id;
+          const traceBtnHtml = registerTrace(traceId, {
+            title: c.label,
+            badge: bText,
+            badgeCls: bCls,
+            summary: c.summary,
+            exchanges: (c.evidence && c.evidence.exchanges) || [],
+          });
           return '<div class="check-card ' + cls + '">' +
             '<div class="check-card-top">' +
               '<div class="check-card-title"><span class="badge ' + bCls + '">' + bText + '</span> ' + renderTierPill(c.evidenceTier) + ' ' + critPill + ' <span>' + esc(c.label) + '</span></div>' +
@@ -1406,46 +2069,78 @@ export function renderDashboardHtml(): string {
             '</div>' +
             '<p class="check-card-desc">' + esc(c.summary) + '</p>' +
             renderContextTierTable(c) +
-            renderEvidenceDrawer(c) +
+            renderEvidenceDrawer(c, traceBtnHtml) +
+            renderReproDrawer(c.evidence && c.evidence.reproCurl, c.evidence && c.evidence.reproGuide) +
           '</div>';
         }).join("");
       } else {
         adCard.classList.add("hidden");
       }
 
-      // Gemini Native visual cards
-      const gnCard = document.getElementById("geminiNativeCard");
-      if (gnCards.length > 0) {
-        gnCard.classList.remove("hidden");
-        document.getElementById("geminiNativeList").innerHTML = gnCards.map((g) =>
-          '<div class="check-card ' + g.cls + '">' +
-            '<div class="check-card-top">' +
-              '<div class="check-card-title">' + esc(g.title) + '</div>' +
-              '<span class="badge ' + g.badgeCls + '">' + esc(g.badge) + '</span>' +
-            '</div>' +
-            '<p class="check-card-desc">' + esc(g.desc) + '</p>' +
-          '</div>'
-        ).join("");
-      } else {
-        gnCard.classList.add("hidden");
-      }
+      // Family-specific native protocol cards (Gemini / OpenAI / Claude)
+      renderSimpleCardList(document.getElementById("geminiNativeCard"), document.getElementById("geminiNativeList"), gnCards);
+      renderSimpleCardList(document.getElementById("openaiNativeCard"), document.getElementById("openaiNativeList"), oiCards);
+      renderSimpleCardList(document.getElementById("claudeNativeCard"), document.getElementById("claudeNativeList"), clCards);
 
-      // Upstream cloud provider card
+      // Upstream cloud provider & relay architecture card
       const up = r.upstreamSource;
       const upBody = document.getElementById("upstreamBody");
+      const pa = ad && ad.protocolAnalysis;
+      const archNotes = [];
+      if (ad && ad.gatewayDetected) archNotes.push("中转网关软件：" + ad.gatewayDetected);
+      if (pa && pa.direction && pa.direction !== "none") archNotes.push("协议转译链路：" + pa.label);
+      if (ad && ad.encryptedReasoningFormat) archNotes.push("加密思考块格式：" + ad.encryptedReasoningFormat);
+      const paSignalsHtml = (pa && Array.isArray(pa.signals) && pa.signals.length > 0)
+        ? '<ul style="margin:6px 0 0 18px;padding:0;font-size:0.78rem;color:#cbd5e1;">' + pa.signals.map((s) => "<li>" + esc(s) + "</li>").join("") + '</ul>'
+        : "";
+      const archHtml = (archNotes.length > 0 || (pa && pa.direction !== "none"))
+        ? '<div style="margin-top:8px;padding:10px 12px;border-radius:9px;background:rgba(56,189,248,0.08);border:1px solid rgba(56,189,248,0.28);">' +
+            (archNotes.length > 0 ? '<p class="check-card-desc" style="color:#7dd3fc;">🧩 <strong>协议与架构指纹：</strong>' + esc(archNotes.join(" · ")) + '</p>' : '') +
+            (pa && pa.summary ? '<p class="check-card-desc" style="margin-top:4px;color:#e2e8f0;">' + esc(pa.summary) + '</p>' : '') +
+            paSignalsHtml +
+          '</div>'
+        : "";
+
       if (up) {
         const isSanitized = up.provider === "unknown_sanitized";
+        const gemUrl = resolveGeminiUrlForCurl(r);
+        const upReqBody = { contents: [{ role: "user", parts: [{ fileData: { mimeType: "text/plain", fileUri: "gs://bazaarlink-probe-nonexistent-bucket-check/sample.txt" } }] }] };
+        const upCurl = fam === "gemini" ? makeGeminiCurl(gemUrl, upReqBody, true) : makeOpenAiCurl(r, { model: r.modelId, messages: [{ role: "user", content: "hi" }], max_tokens: 8 });
+        const upGuide = fam === "gemini"
+          ? "观察响应头与报错 JSON：若报错含 generativelanguage.googleapis.com 或提示不支持 gs://，通常为 Google AI Studio；若含 aiplatform.googleapis.com / Cloud Storage 权限报错，则为 Vertex AI；若报错被完全改写，说明中转网关清洗了上游特征。"
+          : "观察 HTTP 响应头（如 x-new-api-version、openai-organization、anthropic-ratelimit-* 等），判断是官方直连还是经过了中转网关清洗。";
+        const upTraceBtn = registerTrace("upstream_source", {
+          title: "上游云厂商与网关架构分析",
+          badge: "置信度 " + Math.round((up.confidence || 0) * 100) + "%",
+          badgeCls: isSanitized ? "badge-warn" : "badge-ok",
+          summary: payload.upstreamSummary || "响应头与上游特征分析结果",
+          exchanges: [{
+            label: "上游云厂商特征探测",
+            protocol: fam === "gemini" ? "gemini" : "openai",
+            method: "POST",
+            url: fam === "gemini" ? gemUrl : ((r.baseUrl || "").replace(/\\/+$/, "") + "/chat/completions"),
+            requestHeaders: fam === "gemini" ? { "Content-Type": "application/json", "x-goog-api-key": "***已脱敏***" } : { "Content-Type": "application/json", Authorization: "Bearer ***已脱敏***" },
+            requestBody: fam === "gemini" ? upReqBody : { model: r.modelId, messages: [{ role: "user", content: "hi" }], max_tokens: 8 },
+            responseStatus: null,
+            responseOk: !isSanitized,
+            durationMs: 0,
+            responseBody: up,
+          }],
+        });
         upBody.innerHTML = '<div class="check-card ' + (isSanitized ? "warning" : "pass") + '">' +
           '<div class="check-card-top">' +
             '<div class="check-card-title">' + esc(translateProvider(up.provider, payload.upstreamLabel)) + '</div>' +
             '<span class="badge ' + (isSanitized ? "badge-warn" : "badge-ok") + '">置信度 ' + Math.round((up.confidence || 0) * 100) + '%</span>' +
           '</div>' +
           '<p class="check-card-desc">' + (isSanitized
-            ? "该中转网关（如 new-api 等）已将上游的真实响应头与报错特征全部洗掉，无法仅靠被动响应头判断云厂商。如需区分是 Google AI Studio 还是 Vertex AI，可在上方「高级选项」中填入你自己的官方参照 Key 进行跨源思考签名回放。"
+            ? "该中转网关（如 New-API / One-API 等）已将上游的真实响应头与报错特征全部洗掉，无法仅靠被动响应头判断云厂商。" + (fam === "gemini" ? "如需区分是 Google AI Studio 还是 Vertex AI，可在上方「高级选项」中填入你自己的官方参照 Key 进行跨源思考签名回放。" : "")
             : esc(payload.upstreamSummary || "已通过响应头与边界特征识别出上游云厂商。")) + '</p>' +
+          archHtml +
+          upTraceBtn +
+          renderReproDrawer(upCurl, upGuide) +
         '</div>';
       } else {
-        upBody.innerHTML = '<div class="check-card"><p class="check-card-desc">未启用上游云厂商检测。</p></div>';
+        upBody.innerHTML = '<div class="check-card"><p class="check-card-desc">未启用上游云厂商检测。</p>' + archHtml + '</div>';
       }
 
       // Base results table — ONLY show when base probes actually ran!
@@ -1466,6 +2161,152 @@ export function renderDashboardHtml(): string {
         baseCard.classList.add("hidden");
       }
     }
+
+    const drawerOverlay = document.getElementById("traceDrawerOverlay");
+    const drawerTitleText = document.getElementById("drawerTitleText");
+    const drawerBadge = document.getElementById("drawerBadge");
+    const drawerSubText = document.getElementById("drawerSubText");
+    const drawerTabs = document.getElementById("drawerTabs");
+    const drawerContent = document.getElementById("drawerContent");
+    const drawerCloseBtn = document.getElementById("drawerCloseBtn");
+    let activeDrawerEntry = null;
+
+    function prettyJson(v) {
+      if (v === undefined || v === null) return "";
+      if (typeof v === "string") return v;
+      try { return JSON.stringify(v, null, 2); } catch { return String(v); }
+    }
+
+    function renderKvTable(obj, emptyText) {
+      const entries = obj && typeof obj === "object" ? Object.entries(obj) : [];
+      if (entries.length === 0) return '<div style="font-size:0.75rem;color:#94a3b8;">' + esc(emptyText) + '</div>';
+      return '<table class="pkt-kv-table"><tbody>' + entries.map(([k, v]) =>
+        '<tr><td class="pkt-kv-key">' + esc(k) + '</td><td class="pkt-kv-val">' + esc(String(v)) + '</td></tr>'
+      ).join("") + '</tbody></table>';
+    }
+
+    function renderSingleExchange(ex) {
+      const protoLabel = ex.protocol === "gemini" ? "Gemini 原生协议" : (ex.protocol === "openai_stream" ? "OpenAI SSE 流式" : "OpenAI 兼容协议");
+      const statusNum = ex.responseStatus;
+      const statusStyle = statusNum == null ? "color:#fbbf24" : (statusNum >= 200 && statusNum < 300 ? "color:#4ade80" : "color:#f87171");
+      const statusText = statusNum != null ? ("HTTP " + statusNum) : (ex.error ? ("异常: " + ex.error) : "无 HTTP 状态码");
+      const durText = ex.durationMs ? ((ex.durationMs / 1000).toFixed(2) + " 秒") : "-";
+      const reqBodyText = prettyJson(ex.requestBody) || "（无请求体）";
+      const resBodyText = ex.responseBody !== undefined ? prettyJson(ex.responseBody) : (ex.responseRaw || "（无响应体）");
+      const rawExtra = (ex.responseBody !== undefined && ex.responseRaw)
+        ? '<div class="pkt-sub-label"><span>原始响应文本 / SSE 分片节选</span><button type="button" class="mini-link-btn drawer-copy-btn" data-copy-target="raw">📋 复制原文</button></div><pre class="pkt-pre" data-copy-box="raw">' + esc(ex.responseRaw) + '</pre>'
+        : "";
+
+      drawerContent.innerHTML =
+        '<div class="pkt-section">' +
+          '<div class="pkt-section-title"><span>📤 发出请求（Request）</span><span style="font-size:0.74rem;color:#94a3b8;font-weight:500;">' + esc(ex.label || protoLabel) + '</span></div>' +
+          '<div class="pkt-meta-row">' +
+            '<span class="pkt-pill"><strong>方式</strong>' + esc(ex.method || "POST") + '</span>' +
+            '<span class="pkt-pill"><strong>协议</strong>' + esc(protoLabel) + '</span>' +
+            '<span class="pkt-pill"><strong>地址</strong>' + esc(ex.url || "-") + '</span>' +
+          '</div>' +
+          '<div class="pkt-sub-label"><span>请求头（Request Headers · 密钥已打码）</span></div>' +
+          renderKvTable(ex.requestHeaders, "无请求头") +
+          '<div class="pkt-sub-label"><span>请求体（Request Body JSON）</span><button type="button" class="mini-link-btn drawer-copy-btn" data-copy-target="req">📋 复制请求体</button></div>' +
+          '<pre class="pkt-pre" data-copy-box="req">' + esc(reqBodyText) + '</pre>' +
+        '</div>' +
+        '<div class="pkt-section">' +
+          '<div class="pkt-section-title"><span>📥 收到响应（Response）</span><span style="font-size:0.78rem;font-weight:700;' + statusStyle + '">' + esc(statusText) + '</span></div>' +
+          '<div class="pkt-meta-row">' +
+            '<span class="pkt-pill"><strong>状态码</strong><span style="' + statusStyle + '">' + esc(statusText) + '</span></span>' +
+            '<span class="pkt-pill"><strong>耗时</strong>' + esc(durText) + '</span>' +
+            (ex.error ? '<span class="pkt-pill"><strong>错误</strong>' + esc(ex.error) + '</span>' : '') +
+          '</div>' +
+          '<div class="pkt-sub-label"><span>响应头（Response Headers · 已过滤敏感头）</span></div>' +
+          renderKvTable(ex.responseHeaders, "本次未采集到 HTTP 响应头（可能是超时或汇总记录）") +
+          '<div class="pkt-sub-label"><span>响应体（Response Body）</span><button type="button" class="mini-link-btn drawer-copy-btn" data-copy-target="res">📋 复制响应体</button></div>' +
+          '<pre class="pkt-pre" data-copy-box="res">' + esc(resBodyText) + '</pre>' +
+          rawExtra +
+        '</div>';
+    }
+
+    function openTraceDrawer(traceId) {
+      const store = window.__traceStore || {};
+      const entry = store[traceId];
+      if (!entry || !Array.isArray(entry.exchanges) || entry.exchanges.length === 0) return;
+      activeDrawerEntry = entry;
+      drawerTitleText.textContent = entry.title || "请求与响应报文详情";
+      drawerBadge.className = "badge " + (entry.badgeCls || "badge-info");
+      drawerBadge.textContent = entry.badge || "";
+      drawerSubText.textContent = entry.summary || "";
+      if (entry.exchanges.length > 1) {
+        drawerTabs.classList.remove("hidden");
+        drawerTabs.innerHTML = entry.exchanges.map((ex, i) => {
+          const st = ex.responseStatus != null ? ("HTTP " + ex.responseStatus) : (ex.error || "-");
+          const dt = ex.durationMs ? (" · " + (ex.durationMs / 1000).toFixed(1) + "s") : "";
+          return '<button type="button" class="drawer-tab' + (i === 0 ? ' active' : '') + '" data-tab-idx="' + i + '">第 ' + (i + 1) + ' 次 (' + esc(st) + dt + ')</button>';
+        }).join("");
+      } else {
+        drawerTabs.classList.add("hidden");
+        drawerTabs.innerHTML = "";
+      }
+      renderSingleExchange(entry.exchanges[0]);
+      drawerOverlay.classList.remove("hidden");
+      document.body.style.overflow = "hidden";
+    }
+
+    function closeTraceDrawer() {
+      drawerOverlay.classList.add("hidden");
+      document.body.style.overflow = "";
+    }
+
+    drawerCloseBtn.addEventListener("click", closeTraceDrawer);
+    drawerOverlay.addEventListener("click", (e) => {
+      if (e.target === drawerOverlay) closeTraceDrawer();
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !drawerOverlay.classList.contains("hidden")) closeTraceDrawer();
+    });
+    drawerTabs.addEventListener("click", (e) => {
+      const tab = e.target && e.target.closest ? e.target.closest(".drawer-tab") : null;
+      if (!tab || !activeDrawerEntry) return;
+      const idx = Number(tab.getAttribute("data-tab-idx"));
+      if (!Number.isInteger(idx) || !activeDrawerEntry.exchanges[idx]) return;
+      drawerTabs.querySelectorAll(".drawer-tab").forEach((t) => t.classList.remove("active"));
+      tab.classList.add("active");
+      renderSingleExchange(activeDrawerEntry.exchanges[idx]);
+    });
+    drawerContent.addEventListener("click", async (e) => {
+      const btn = e.target && e.target.closest ? e.target.closest(".drawer-copy-btn") : null;
+      if (!btn) return;
+      const key = btn.getAttribute("data-copy-target");
+      const pre = drawerContent.querySelector('[data-copy-box="' + key + '"]');
+      if (!pre) return;
+      try {
+        await navigator.clipboard.writeText(pre.textContent || "");
+        const old = btn.textContent;
+        btn.textContent = "✓ 已复制";
+        setTimeout(() => { btn.textContent = old; }, 1500);
+      } catch {
+        alert("复制失败，请手动选中文本复制。");
+      }
+    });
+
+    resultSection.addEventListener("click", async (e) => {
+      const traceBtn = e.target && e.target.closest ? e.target.closest(".trace-open-btn") : null;
+      if (traceBtn) {
+        openTraceDrawer(traceBtn.getAttribute("data-trace-id"));
+        return;
+      }
+      const btn = e.target && e.target.closest ? e.target.closest(".copy-curl-btn") : null;
+      if (!btn) return;
+      const box = btn.closest("details.repro-box");
+      const pre = box ? box.querySelector(".repro-pre") : null;
+      if (!pre) return;
+      try {
+        await navigator.clipboard.writeText(pre.textContent || "");
+        const old = btn.textContent;
+        btn.textContent = "✓ 已复制";
+        setTimeout(() => { btn.textContent = old; }, 1600);
+      } catch {
+        alert("复制失败，请手动选中下方命令复制。");
+      }
+    });
 
     document.getElementById("copySummaryBtn").addEventListener("click", async () => {
       if (!lastPayload) return;
@@ -1493,13 +2334,42 @@ export function renderDashboardHtml(): string {
       const r = lastPayload.report;
       const styleText = document.querySelector("style") ? document.querySelector("style").textContent : "";
       const clone = resultSection.cloneNode(true);
-      clone.querySelectorAll("button").forEach((b) => b.remove());
+      clone.querySelectorAll("#copySummaryBtn, #exportHtmlBtn, #downloadBtn").forEach((b) => b.remove());
       clone.querySelectorAll("details.evidence-box").forEach((d) => d.setAttribute("open", ""));
+      const drawerHtml = drawerOverlay.outerHTML;
+      const safeTraceJson = JSON.stringify(window.__traceStore || {}).replace(/</g, "\\\\u003c");
+      const offlineScript = [
+        "(function(){",
+        "  var drawerOverlay = document.getElementById('traceDrawerOverlay');",
+        "  var drawerTitleText = document.getElementById('drawerTitleText');",
+        "  var drawerBadge = document.getElementById('drawerBadge');",
+        "  var drawerSubText = document.getElementById('drawerSubText');",
+        "  var drawerTabs = document.getElementById('drawerTabs');",
+        "  var drawerContent = document.getElementById('drawerContent');",
+        "  var drawerCloseBtn = document.getElementById('drawerCloseBtn');",
+        "  var activeDrawerEntry = null;",
+        "  try { window.__traceStore = JSON.parse(document.getElementById('traceStoreData').textContent || '{}'); } catch { window.__traceStore = {}; }",
+        esc.toString(),
+        prettyJson.toString(),
+        renderKvTable.toString(),
+        renderSingleExchange.toString(),
+        openTraceDrawer.toString(),
+        closeTraceDrawer.toString(),
+        "  drawerCloseBtn.addEventListener('click', closeTraceDrawer);",
+        "  drawerOverlay.addEventListener('click', function(e){ if (e.target === drawerOverlay) closeTraceDrawer(); });",
+        "  document.addEventListener('keydown', function(e){ if (e.key === 'Escape' && !drawerOverlay.classList.contains('hidden')) closeTraceDrawer(); });",
+        "  drawerTabs.addEventListener('click', function(e){ var t = e.target && e.target.closest ? e.target.closest('.drawer-tab') : null; if (!t || !activeDrawerEntry) return; var i = Number(t.getAttribute('data-tab-idx')); if (!activeDrawerEntry.exchanges[i]) return; drawerTabs.querySelectorAll('.drawer-tab').forEach(function(x){ x.classList.remove('active'); }); t.classList.add('active'); renderSingleExchange(activeDrawerEntry.exchanges[i]); });",
+        "  document.addEventListener('click', function(e){ var tr = e.target && e.target.closest ? e.target.closest('.trace-open-btn') : null; if (tr) { openTraceDrawer(tr.getAttribute('data-trace-id')); return; } var cp = e.target && e.target.closest ? e.target.closest('.drawer-copy-btn') : null; if (cp) { var box = drawerContent.querySelector('[data-copy-box=' + JSON.stringify(cp.getAttribute('data-copy-target')) + ']'); if (box && navigator.clipboard) { navigator.clipboard.writeText(box.textContent || '').then(function(){ var o = cp.textContent; cp.textContent = '✓ 已复制'; setTimeout(function(){ cp.textContent = o; }, 1400); }); } return; } var cc = e.target && e.target.closest ? e.target.closest('.copy-curl-btn') : null; if (cc) { var pre = cc.closest('details.repro-box') && cc.closest('details.repro-box').querySelector('.repro-pre'); if (pre && navigator.clipboard) { navigator.clipboard.writeText(pre.textContent || '').then(function(){ var o = cc.textContent; cc.textContent = '✓ 已复制'; setTimeout(function(){ cc.textContent = o; }, 1400); }); } } });",
+        "})();",
+      ].join("\\n");
       const titleText = "中转站检测报告 - " + (r.claimedModel || r.modelId || "model");
       const htmlDoc = '<!doctype html><html lang="zh-CN"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" /><title>' +
         esc(titleText) + '</title><style>' + styleText + '</style></head><body><div class="container">' +
-        '<div class="hero-head"><h1>🔍 AI 中转站真伪与防掺水检测报告</h1><p>本报告为离线独立存证文件，已自动脱敏，不包含完整 API Key。</p></div>' +
-        clone.innerHTML + '</div></body></html>';
+        '<div class="hero-head"><h1>🔍 AI 中转站真伪与防掺水检测报告</h1><p>本报告为离线独立存证文件，已自动脱敏，不包含完整 API Key。每个检测项均可点击按钮在右侧抽屉查看完整请求/响应报文，或展开查看 curl 复测示例。</p></div>' +
+        clone.innerHTML + '</div>' + drawerHtml +
+        '<scr' + 'ipt id="traceStoreData" type="application/json">' + safeTraceJson + '</scr' + 'ipt>' +
+        '<scr' + 'ipt>' + offlineScript + '</scr' + 'ipt>' +
+        '</body></html>';
       const blob = new Blob([htmlDoc], { type: "text/html;charset=utf-8" });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -1520,19 +2390,314 @@ export function renderDashboardHtml(): string {
       URL.revokeObjectURL(url);
     });
 
+    const historyDetails = document.getElementById("historyDetails");
+    const historyCountBadge = document.getElementById("historyCountBadge");
+    const historyBtnCount = document.getElementById("historyBtnCount");
+    const historyListEl = document.getElementById("historyList");
+    const historyFilterInput = document.getElementById("historyFilterInput");
+    let historyItems = [];
+    let activeHistoryId = null;
+
+    function renderHistoryList() {
+      const q = (historyFilterInput.value || "").trim().toLowerCase();
+      const filtered = q
+        ? historyItems.filter((it) =>
+            String(it.claimedModel || it.modelId || "").toLowerCase().includes(q) ||
+            String(it.baseUrl || "").toLowerCase().includes(q) ||
+            String(it.protocolLabel || "").toLowerCase().includes(q)
+          )
+        : historyItems;
+
+      historyCountBadge.textContent = String(historyItems.length);
+      historyBtnCount.textContent = String(historyItems.length);
+
+      if (filtered.length === 0) {
+        historyListEl.innerHTML = '<div class="history-empty">' + (historyItems.length === 0 ? "暂无历史检测记录，完成一次检测后会自动保存在本地。" : "没有匹配当前关键词的历史记录。") + '</div>';
+        return;
+      }
+
+      const famTagMap = { gemini: "Gemini", openai: "GPT/OpenAI", claude: "Claude", generic: "通用" };
+      historyListEl.innerHTML = filtered.map((it) => {
+        const isActive = activeHistoryId && activeHistoryId === it.id;
+        let vCls = "badge-ok", vTxt = "✅ 纯净";
+        if (it.verdict === "diluted") { vCls = "badge-err"; vTxt = "🚨 疑似掺水"; }
+        else if (it.protocolTranslated) { vCls = "badge-warn"; vTxt = "⚠️ 协议转译"; }
+        else if (it.verdict === "suspicious") { vCls = "badge-warn"; vTxt = "⚠️ 有警告"; }
+        const timeStr = it.createdAt ? new Date(it.createdAt).toLocaleString() : "-";
+        const famTag = famTagMap[it.modelFamily] || it.modelFamily || "通用";
+        const protoPill = it.protocolLabel ? ('<span class="badge badge-info">' + esc(it.protocolLabel) + '</span>') : "";
+        return '<div class="history-item' + (isActive ? ' active' : '') + '" data-history-id="' + esc(it.id) + '">' +
+          '<div class="history-main">' +
+            '<div class="history-title-row">' +
+              '<span class="badge ' + vCls + '">' + vTxt + '</span>' +
+              '<strong class="history-model">' + esc(it.claimedModel || it.modelId) + '</strong>' +
+              '<span class="badge badge-info">' + esc(famTag) + '</span>' +
+              protoPill +
+            '</div>' +
+            '<div class="history-meta">' +
+              '<span>🌐 ' + esc(it.baseUrl) + '</span>' +
+              (it.maskedApiKey ? ('<span>🔑 ' + esc(it.maskedApiKey) + '</span>') : '') +
+              '<span>🕒 ' + esc(timeStr) + '</span>' +
+              '<span>📊 ' + it.passCnt + ' 通过 · ' + it.warnCnt + ' 警告 · ' + it.failCnt + ' 失败' + (it.durationMs ? (' · ' + fmtDur(it.durationMs)) : '') + '</span>' +
+            '</div>' +
+          '</div>' +
+          '<div class="history-actions">' +
+            '<button type="button" class="btn btn-secondary btn-sm history-view-btn" data-id="' + esc(it.id) + '">👁️ 查看报告</button>' +
+            '<button type="button" class="mini-link-btn history-del-btn" data-id="' + esc(it.id) + '" style="color:#f87171;">删除</button>' +
+          '</div>' +
+        '</div>';
+      }).join("");
+    }
+
+    async function loadHistory(highlightId) {
+      if (highlightId) activeHistoryId = highlightId;
+      try {
+        const res = await fetch("/api/history");
+        const data = await res.json();
+        historyItems = Array.isArray(data.items) ? data.items : [];
+        renderHistoryList();
+      } catch {
+        historyListEl.innerHTML = '<div class="history-empty">加载历史记录失败。</div>';
+      }
+    }
+
+    historyFilterInput.addEventListener("input", renderHistoryList);
+    document.getElementById("refreshHistoryBtn").addEventListener("click", () => loadHistory());
+    document.getElementById("openHistoryBtn").addEventListener("click", () => {
+      historyDetails.open = true;
+      historyDetails.scrollIntoView({ behavior: "smooth", block: "start" });
+      loadHistory();
+    });
+    document.getElementById("clearHistoryBtn").addEventListener("click", async () => {
+      if (historyItems.length === 0) return;
+      if (!confirm("确定要清空全部 " + historyItems.length + " 条本地历史检测记录吗？")) return;
+      try {
+        await fetch("/api/history", { method: "DELETE" });
+        activeHistoryId = null;
+        await loadHistory();
+      } catch {
+        alert("清空历史记录失败。");
+      }
+    });
+
+    historyListEl.addEventListener("click", async (e) => {
+      const viewBtn = e.target && e.target.closest ? e.target.closest(".history-view-btn") : null;
+      if (viewBtn) {
+        const id = viewBtn.getAttribute("data-id");
+        if (!id) return;
+        const oldText = viewBtn.textContent;
+        viewBtn.textContent = "加载中...";
+        viewBtn.disabled = true;
+        try {
+          const res = await fetch("/api/history/" + encodeURIComponent(id));
+          if (!res.ok) throw new Error("记录不存在或已被删除");
+          const record = await res.json();
+          activeHistoryId = id;
+          renderHistoryList();
+          renderResult(record.payload);
+          resultSection.scrollIntoView({ behavior: "smooth", block: "start" });
+        } catch (err) {
+          alert("打开历史报告失败：" + (err.message || err));
+        } finally {
+          viewBtn.textContent = oldText;
+          viewBtn.disabled = false;
+        }
+        return;
+      }
+      const delBtn = e.target && e.target.closest ? e.target.closest(".history-del-btn") : null;
+      if (delBtn) {
+        const id = delBtn.getAttribute("data-id");
+        if (!id || !confirm("确定删除这条历史记录？")) return;
+        try {
+          await fetch("/api/history/" + encodeURIComponent(id), { method: "DELETE" });
+          if (activeHistoryId === id) activeHistoryId = null;
+          await loadHistory();
+        } catch {
+          alert("删除失败。");
+        }
+      }
+    });
+
     loadCatalog();
+    loadHistory();
   </script>
 </body>
 </html>`;
 }
 
+const MAX_HISTORY_RECORDS = 50;
+const HISTORY_ID_RE = /^[a-zA-Z0-9_-]{4,64}$/;
+
+interface SavedProbePayload {
+  report: RunReport;
+  identitySummary: string | null;
+  upstreamSummary: string | null;
+  upstreamLabel: string | null;
+  antiDilutionSummary: string | null;
+  antiDilutionLabel: string | null;
+}
+
+function buildHistorySummary(id: string, payload: SavedProbePayload): HistorySummary {
+  const r = payload.report;
+  const ad = r.antiDilution;
+  const pa = ad?.protocolAnalysis;
+  const startedMs = r.startedAt ? new Date(r.startedAt).getTime() : 0;
+  const completedMs = r.completedAt ? new Date(r.completedAt).getTime() : Date.now();
+  const durationMs = startedMs && completedMs >= startedMs ? completedMs - startedMs : 0;
+
+  let passCnt = 0;
+  let warnCnt = 0;
+  let failCnt = 0;
+  if (ad && Array.isArray(ad.checks)) {
+    passCnt = ad.passedCount;
+    warnCnt = ad.warningCount;
+    failCnt = ad.failedCount;
+  } else if (Array.isArray(r.results)) {
+    for (const item of r.results) {
+      if (item.passed === true) passCnt++;
+      else if (item.passed === "warning") warnCnt++;
+      else if (item.passed === false || item.status === "error") failCnt++;
+    }
+  }
+
+  return {
+    id,
+    createdAt: r.completedAt || new Date().toISOString(),
+    modelId: r.modelId,
+    claimedModel: r.claimedModel || r.modelId,
+    modelFamily: ad?.modelFamily ?? detectModelFamily(r.claimedModel || r.modelId),
+    baseUrl: r.baseUrl,
+    maskedApiKey: r.maskedApiKey,
+    verdict: ad?.verdict ?? (failCnt > 0 ? "diluted" : warnCnt > 0 ? "suspicious" : "clean"),
+    protocolTranslated: Boolean(ad?.protocolTranslated),
+    protocolLabel: pa && pa.direction !== "none" ? pa.label : undefined,
+    upstreamLabel: payload.upstreamLabel ?? undefined,
+    passCnt,
+    warnCnt,
+    failCnt,
+    durationMs,
+  };
+}
+
+function createHistoryStore(historyDir: string | null) {
+  const mem = new Map<string, HistoryRecord>();
+
+  const ensureDir = () => {
+    if (historyDir) fs.mkdirSync(historyDir, { recursive: true });
+  };
+
+  const pruneDisk = () => {
+    if (!historyDir) return;
+    try {
+      const files = fs.readdirSync(historyDir).filter((f) => f.endsWith(".json")).sort();
+      if (files.length > MAX_HISTORY_RECORDS) {
+        const toDelete = files.slice(0, files.length - MAX_HISTORY_RECORDS);
+        for (const f of toDelete) {
+          try { fs.unlinkSync(path.join(historyDir, f)); } catch { /* ignore */ }
+        }
+      }
+    } catch { /* ignore */ }
+  };
+
+  return {
+    save(payload: SavedProbePayload): HistorySummary {
+      const id = `${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
+      const summary = buildHistorySummary(id, payload);
+      const record: HistoryRecord = { summary, payload };
+      if (!historyDir) {
+        mem.set(id, record);
+        if (mem.size > MAX_HISTORY_RECORDS) {
+          const oldestKey = mem.keys().next().value;
+          if (oldestKey) mem.delete(oldestKey);
+        }
+        return summary;
+      }
+      try {
+        ensureDir();
+        fs.writeFileSync(path.join(historyDir, `${id}.json`), JSON.stringify(record), "utf-8");
+        pruneDisk();
+      } catch {
+        // Fallback to memory if disk is read-only
+        mem.set(id, record);
+      }
+      return summary;
+    },
+
+    list(): HistorySummary[] {
+      if (!historyDir) {
+        return Array.from(mem.values())
+          .map((r) => r.summary)
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      }
+      const items: HistorySummary[] = [];
+      try {
+        if (!fs.existsSync(historyDir)) return [];
+        const files = fs.readdirSync(historyDir).filter((f) => f.endsWith(".json"));
+        for (const f of files) {
+          try {
+            const raw = fs.readFileSync(path.join(historyDir, f), "utf-8");
+            const parsed = JSON.parse(raw) as Partial<HistoryRecord>;
+            if (parsed && parsed.summary && typeof parsed.summary.id === "string") {
+              items.push(parsed.summary);
+            }
+          } catch { /* ignore corrupted file */ }
+        }
+      } catch { /* ignore */ }
+      return items.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    },
+
+    get(id: string): HistoryRecord | null {
+      if (!HISTORY_ID_RE.test(id)) return null;
+      if (!historyDir) return mem.get(id) ?? null;
+      const fp = path.join(historyDir, `${id}.json`);
+      try {
+        if (!fs.existsSync(fp)) return null;
+        return JSON.parse(fs.readFileSync(fp, "utf-8")) as HistoryRecord;
+      } catch {
+        return null;
+      }
+    },
+
+    remove(id: string): boolean {
+      if (!HISTORY_ID_RE.test(id)) return false;
+      if (!historyDir) return mem.delete(id);
+      const fp = path.join(historyDir, `${id}.json`);
+      try {
+        if (!fs.existsSync(fp)) return false;
+        fs.unlinkSync(fp);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+
+    clear(): void {
+      mem.clear();
+      if (!historyDir) return;
+      try {
+        if (!fs.existsSync(historyDir)) return;
+        for (const f of fs.readdirSync(historyDir)) {
+          if (f.endsWith(".json")) {
+            try { fs.unlinkSync(path.join(historyDir, f)); } catch { /* ignore */ }
+          }
+        }
+      } catch { /* ignore */ }
+    },
+  };
+}
+
 export function createWebServer(options: WebServerOptions = {}): http.Server {
   const runner = options.runner ?? runProbes;
   const preflightChecker = options.preflightChecker ?? checkConnectivity;
+  const resolvedHistoryDir =
+    options.historyDir === null
+      ? null
+      : (options.historyDir ?? process.env.PROBE_HISTORY_DIR ?? path.join(process.cwd(), ".probe-history"));
+  const historyStore = createHistoryStore(resolvedHistoryDir);
 
   return http.createServer(async (req, res) => {
     const method = req.method ?? "GET";
-    const urlPath = (req.url ?? "/").split("?")[0];
+    const urlPath = (req.url ?? "/").split("?")[0] ?? "/";
 
     if (method === "GET" && urlPath === "/api/health") {
       sendJson(res, 200, { status: "ok", version: "0.16.0" });
@@ -1542,6 +2707,43 @@ export function createWebServer(options: WebServerOptions = {}): http.Server {
     if (method === "GET" && urlPath === "/api/probes") {
       sendJson(res, 200, buildProbeCatalog());
       return;
+    }
+
+    if (method === "GET" && urlPath === "/api/history") {
+      sendJson(res, 200, { items: historyStore.list() });
+      return;
+    }
+
+    if (method === "DELETE" && urlPath === "/api/history") {
+      historyStore.clear();
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    if (urlPath.startsWith("/api/history/")) {
+      const id = decodeURIComponent(urlPath.slice("/api/history/".length));
+      if (!HISTORY_ID_RE.test(id)) {
+        sendJson(res, 400, { error: "无效的历史记录 ID" });
+        return;
+      }
+      if (method === "GET") {
+        const record = historyStore.get(id);
+        if (!record) {
+          sendJson(res, 404, { error: "历史记录不存在或已被删除" });
+          return;
+        }
+        sendJson(res, 200, record);
+        return;
+      }
+      if (method === "DELETE") {
+        const removed = historyStore.remove(id);
+        if (!removed) {
+          sendJson(res, 404, { error: "历史记录不存在" });
+          return;
+        }
+        sendJson(res, 200, { ok: true });
+        return;
+      }
     }
 
     if (method === "GET" && (urlPath === "/" || urlPath === "/index.html")) {
@@ -1580,14 +2782,16 @@ export function createWebServer(options: WebServerOptions = {}): http.Server {
         }
         const rawReport = await runner(runOpts);
         const report = localizeReport(rawReport);
-        sendJson(res, 200, {
+        const donePayload: SavedProbePayload = {
           report,
           identitySummary: report.identitySignals ? describeIdentitySignals(report.identitySignals) : null,
           upstreamSummary: report.upstreamSource ? describeUpstreamSource(report.upstreamSource) : null,
           upstreamLabel: report.upstreamSource ? formatUpstreamProviderLabel(report.upstreamSource.provider) : null,
           antiDilutionSummary: report.antiDilution ? describeAntiDilution(report.antiDilution) : null,
           antiDilutionLabel: report.antiDilution ? formatAntiDilutionVerdictLabel(report.antiDilution.verdict) : null,
-        });
+        };
+        const saved = historyStore.save(donePayload);
+        sendJson(res, 200, { ...donePayload, historyId: saved.id });
       } catch (err) {
         sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
       }
@@ -1645,14 +2849,19 @@ export function createWebServer(options: WebServerOptions = {}): http.Server {
           });
           if (!ac.signal.aborted) {
             const report = localizeReport(rawReport);
-            sendEvent({
-              type: "done",
+            const donePayload: SavedProbePayload = {
               report,
               identitySummary: report.identitySignals ? describeIdentitySignals(report.identitySignals) : null,
               upstreamSummary: report.upstreamSource ? describeUpstreamSource(report.upstreamSource) : null,
               upstreamLabel: report.upstreamSource ? formatUpstreamProviderLabel(report.upstreamSource.provider) : null,
               antiDilutionSummary: report.antiDilution ? describeAntiDilution(report.antiDilution) : null,
               antiDilutionLabel: report.antiDilution ? formatAntiDilutionVerdictLabel(report.antiDilution.verdict) : null,
+            };
+            const saved = historyStore.save(donePayload);
+            sendEvent({
+              type: "done",
+              historyId: saved.id,
+              ...donePayload,
             });
           }
         } catch (runErr) {

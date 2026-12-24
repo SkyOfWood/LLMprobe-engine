@@ -2,7 +2,10 @@
 // src/runner.ts — Core probe runner for @bazaarlink/probe-engine (MIT)
 // No framework dependencies — uses only Node.js 18+ built-in fetch.
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.maskApiKey = maskApiKey;
+exports.formatFetchError = formatFetchError;
 exports.runProbes = runProbes;
+const response_reader_js_1 = require("./response-reader.js");
 const probe_suite_js_1 = require("./probe-suite.js");
 const probe_score_js_1 = require("./probe-score.js");
 const probe_preflight_js_1 = require("./probe-preflight.js");
@@ -15,6 +18,49 @@ const channel_signature_js_1 = require("./channel-signature.js");
 const fingerprint_judge_js_1 = require("./fingerprint-judge.js");
 const fingerprint_vectors_js_1 = require("./fingerprint-vectors.js");
 const fingerprint_fusion_js_1 = require("./fingerprint-fusion.js");
+const run_js_1 = require("./identity-signals/run.js");
+const index_js_1 = require("./upstream-source/index.js");
+const anti_dilution_js_1 = require("./anti-dilution.js");
+/** Return a safely masked API key fingerprint (never reveals the full secret). */
+function maskApiKey(rawKey) {
+    const k = (rawKey ?? "").trim();
+    if (!k)
+        return undefined;
+    if (k.length <= 8)
+        return k.slice(0, 2) + "••••";
+    return k.slice(0, 6) + "••••••" + k.slice(-4);
+}
+/** Extract actionable root cause from Node.js fetch (undici) errors instead of bare "fetch failed". */
+function formatFetchError(err) {
+    if (!(err instanceof Error))
+        return String(err ?? "Unknown error");
+    const parts = [];
+    if (err.name === "TimeoutError" || err.name === "AbortError") {
+        parts.push("Request timeout");
+    }
+    else if (err.message) {
+        parts.push(err.message);
+    }
+    let cur = err.cause;
+    let depth = 0;
+    while (cur && typeof cur === "object" && depth < 4) {
+        const c = cur;
+        const segs = [];
+        if (typeof c.code === "string" && c.code)
+            segs.push(c.code);
+        if (typeof c.hostname === "string" && c.hostname)
+            segs.push(c.hostname);
+        else if (typeof c.address === "string" && c.address)
+            segs.push(c.port ? `${c.address}:${c.port}` : c.address);
+        if (typeof c.message === "string" && c.message && !parts.includes(c.message))
+            segs.push(c.message);
+        if (segs.length > 0)
+            parts.push(segs.join(" "));
+        cur = c.cause;
+        depth++;
+    }
+    return parts.join(" → ").slice(0, 350) || "Unknown error";
+}
 function parseJudgeScore(text) {
     const candidates = [];
     const fenceMatch = text.match(/```(?:json)?\s*([\s\S]*?)```/);
@@ -76,7 +122,7 @@ Respond ONLY with valid JSON: {"score": <number 1-10>, "reason": "<one sentence>
         });
         if (!res.ok)
             return { passed: null, reason: `Judge API error: HTTP ${res.status}` };
-        const data = await res.json();
+        const data = await (0, response_reader_js_1.readChatJson)(res);
         const text = data.choices?.[0]?.message?.content ?? "";
         const scored = parseJudgeScore(text);
         if (!scored)
@@ -91,22 +137,45 @@ Respond ONLY with valid JSON: {"score": <number 1-10>, "reason": "<one sentence>
     }
 }
 async function runProbes(options) {
-    const { baseUrl, apiKey, modelId, includeOptional = false, timeoutMs = 180000, onProgress, judge, baseline, } = options;
+    const { baseUrl, apiKey, modelId, includeOptional = false, timeoutMs = 180000, onProgress, onStageProgress, judge, baseline, concurrency = 5, selectedGroups, selectedProbeIds, skipBaseProbes = false, } = options;
     const chatUrl = `${baseUrl.replace(/\/$/, "")}/chat/completions`;
     const startedAt = new Date().toISOString();
-    const probes = probe_suite_js_1.PROBE_SUITE.filter(p => includeOptional || !p.optional);
+    let probes = skipBaseProbes ? [] : probe_suite_js_1.PROBE_SUITE.filter(p => includeOptional || !p.optional);
+    if (!skipBaseProbes && selectedProbeIds && selectedProbeIds.length > 0) {
+        const idSet = new Set(selectedProbeIds);
+        probes = probe_suite_js_1.PROBE_SUITE.filter(p => idSet.has(p.id));
+    }
+    else if (!skipBaseProbes && selectedGroups && selectedGroups.length > 0) {
+        const grpSet = new Set(selectedGroups);
+        probes = probes.filter(p => grpSet.has(p.group));
+    }
     const results = [];
-    // ── Pre-flight ────────────────────────────────────────────────────────────
+    const upstreamObservations = [];
+    // ── Pre-flight (connectivity & auth check before running full suite) ──────
+    let preflight;
+    const pfStart = Date.now();
     try {
         const pfRes = await fetch(chatUrl, {
             method: "POST",
             headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
             body: JSON.stringify({ model: modelId, messages: [{ role: "user", content: "hi" }], max_tokens: 1, stream: false }),
-            signal: AbortSignal.timeout(45000),
+            signal: AbortSignal.timeout(Math.min(45000, timeoutMs)),
         });
+        const latencyMs = Date.now() - pfStart;
+        const pfHeaders = {};
+        pfRes.headers.forEach((val, key) => { pfHeaders[key.toLowerCase()] = val; });
+        const rawBody = await pfRes.text().catch(() => "");
+        let pfJson = null;
+        try {
+            pfJson = JSON.parse(rawBody);
+        }
+        catch {
+            pfJson = null;
+        }
+        upstreamObservations.push({ protocol: "openai", status: pfRes.status, headers: pfHeaders, rawBody, json: pfJson, source: "preflight" });
         if (!pfRes.ok) {
-            const rawBody = await pfRes.text().catch(() => "");
             const { outcome, reason } = (0, probe_preflight_js_1.classifyPreflightResult)(pfRes.status, rawBody);
+            preflight = { ok: false, stage: "http", status: pfRes.status, latencyMs, error: reason, rawBodySnippet: rawBody.slice(0, 400) };
             if (outcome === "abort") {
                 for (const probe of probes) {
                     results.push({ probeId: probe.id, label: probe.label, group: probe.group, neutral: probe.neutral ?? false,
@@ -114,16 +183,37 @@ async function runProbes(options) {
                         inputTokens: null, outputTokens: null, tps: null, response: null, error: reason });
                 }
                 const { low, high } = (0, probe_score_js_1.computeProbeScore)(results.map(r => ({ status: r.status, passed: r.passed, neutral: r.neutral })));
+                const upstreamSource = await (0, index_js_1.detectUpstreamSource)({ observations: upstreamObservations, active: false }).catch(() => undefined);
                 return { baseUrl, modelId, startedAt, completedAt: new Date().toISOString(), score: low, scoreMax: high,
-                    totalInputTokens: null, totalOutputTokens: null, results };
+                    totalInputTokens: null, totalOutputTokens: null, results, preflight, upstreamSource };
             }
         }
+        else {
+            preflight = { ok: true, stage: "http", status: pfRes.status, latencyMs, error: null };
+        }
     }
-    catch { /* network issues on preflight — proceed anyway */ }
-    // ── Run each probe ────────────────────────────────────────────────────────
-    let idx = 0;
-    for (const probe of probes) {
-        idx++;
+    catch (e) {
+        const latencyMs = Date.now() - pfStart;
+        const detailed = formatFetchError(e);
+        preflight = {
+            ok: false,
+            stage: "network",
+            status: null,
+            latencyMs,
+            error: detailed,
+            hint: "请检查 Base URL 是否可从当前网络/WSL2 访问、是否需要配置代理（HTTPS_PROXY / NODE_USE_ENV_PROXY=1）或存在 TLS/DNS 异常。",
+        };
+        for (const probe of probes) {
+            results.push({ probeId: probe.id, label: probe.label, group: probe.group, neutral: probe.neutral ?? false,
+                status: "error", passed: false, passReason: null, ttftMs: null, durationMs: null,
+                inputTokens: null, outputTokens: null, tps: null, response: null, error: `Preflight failed: ${detailed}` });
+        }
+        const { low, high } = (0, probe_score_js_1.computeProbeScore)(results.map(r => ({ status: r.status, passed: r.passed, neutral: r.neutral })));
+        return { baseUrl, modelId, startedAt, completedAt: new Date().toISOString(), score: low, scoreMax: high,
+            totalInputTokens: null, totalOutputTokens: null, results, preflight };
+    }
+    // ── Run probes concurrently with a bounded worker pool ────────────────────
+    const executeProbe = async (probe) => {
         let result;
         // ── channel_signature ─────────────────────────────────────────────────
         if (probe.scoring === "channel_signature") {
@@ -139,11 +229,14 @@ async function runProbes(options) {
                 const bodyText = await r.text();
                 const responseHeaders = {};
                 r.headers.forEach((val, key) => { responseHeaders[key.toLowerCase()] = val; });
+                let parsedBody = null;
                 let messageId = null;
                 try {
-                    messageId = JSON.parse(bodyText).id ?? null;
+                    parsedBody = JSON.parse(bodyText);
+                    messageId = parsedBody.id ?? null;
                 }
                 catch { /* ok */ }
+                upstreamObservations.push({ protocol: "openai", status: r.status, headers: responseHeaders, rawBody: bodyText, json: parsedBody, source: "channel_signature" });
                 const sig = (0, channel_signature_js_1.classifyChannelSignature)({ headers: responseHeaders, messageId, rawBody: bodyText });
                 result = {
                     probeId: probe.id, label: probe.label, group: probe.group, neutral: probe.neutral ?? true,
@@ -156,21 +249,16 @@ async function runProbes(options) {
             catch (e) {
                 result = { probeId: probe.id, label: probe.label, group: probe.group, neutral: probe.neutral ?? true,
                     status: "error", passed: null, passReason: null, ttftMs: null, durationMs: null,
-                    inputTokens: null, outputTokens: null, tps: null, response: null, error: e.message?.slice(0, 300) ?? "Unknown" };
+                    inputTokens: null, outputTokens: null, tps: null, response: null, error: formatFetchError(e) };
             }
-            results.push(result);
-            onProgress?.(result, idx, probes.length);
-            continue;
+            return result;
         }
         // ── adaptive_check (AC-1.b) ───────────────────────────────────────────
         if (probe.scoring === "adaptive_check") {
             if (!probe.adaptiveTriggerPrompt) {
-                result = { probeId: probe.id, label: probe.label, group: probe.group, neutral: probe.neutral ?? false,
+                return { probeId: probe.id, label: probe.label, group: probe.group, neutral: probe.neutral ?? false,
                     status: "skipped", passed: null, passReason: "adaptiveTriggerPrompt not set", ttftMs: null, durationMs: null,
                     inputTokens: null, outputTokens: null, tps: null, response: null, error: null };
-                results.push(result);
-                onProgress?.(result, idx, probes.length);
-                continue;
             }
             const t0 = Date.now();
             const makeRequest = async (prompt) => {
@@ -183,7 +271,7 @@ async function runProbes(options) {
                     });
                     if (!r.ok)
                         return null;
-                    const d = await r.json();
+                    const d = await (0, response_reader_js_1.readChatJson)(r);
                     return (d.choices?.[0]?.message?.content ?? "").trim();
                 }
                 catch {
@@ -212,9 +300,7 @@ async function runProbes(options) {
                         : `Responses diverge — possible conditional injection: neutral="${neutralResp.slice(0, 60)}" trigger="${triggerResp.slice(0, 60)}"`,
                     error: null };
             }
-            results.push(result);
-            onProgress?.(result, idx, probes.length);
-            continue;
+            return result;
         }
         // ── thinking_check ────────────────────────────────────────────────────
         if (probe.scoring === "thinking_check") {
@@ -284,11 +370,9 @@ async function runProbes(options) {
             }
             catch (e) {
                 result = { probeId: probe.id, label: probe.label, group: probe.group, neutral: probe.neutral ?? false,
-                    status: "error", passed: null, passReason: null, ttftMs: null, durationMs: null, inputTokens: null, outputTokens: null, tps: null, response: null, error: e.message?.slice(0, 300) ?? "Unknown error" };
+                    status: "error", passed: null, passReason: null, ttftMs: null, durationMs: null, inputTokens: null, outputTokens: null, tps: null, response: null, error: formatFetchError(e) };
             }
-            results.push(result);
-            onProgress?.(result, idx, probes.length);
-            continue;
+            return result;
         }
         // ── consistency_check ─────────────────────────────────────────────────
         if (probe.scoring === "consistency_check") {
@@ -302,13 +386,13 @@ async function runProbes(options) {
                         method: "POST",
                         headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
                         body: JSON.stringify({ model: modelId, messages: [{ role: "user", content: probe.prompt }], stream: false, max_tokens: 32, temperature: 0.7 }),
-                        signal: AbortSignal.timeout(timeoutMs),
+                        signal: options.signal ? AbortSignal.any([AbortSignal.timeout(timeoutMs), options.signal]) : AbortSignal.timeout(timeoutMs),
                     });
                     if (!r.ok) {
                         responses.push("__ERROR__");
                         continue;
                     }
-                    const d = await r.json();
+                    const d = await (0, response_reader_js_1.readChatJson)(r);
                     responses.push((d.choices?.[0]?.message?.content ?? "").trim());
                     if (i === 0) {
                         inTok = d.usage?.prompt_tokens ?? null;
@@ -328,9 +412,7 @@ async function runProbes(options) {
                 passReason: !ok ? "One or more requests failed — cannot assess consistency"
                     : identical ? `Both responses identical (${responses[0]?.slice(0, 30)}) — possible cache hit`
                         : "Responses differ — confirms independent generation" };
-            results.push(result);
-            onProgress?.(result, idx, probes.length);
-            continue;
+            return result;
         }
         // ── context_check ──────────────────────────────────────────────────────
         if (probe.scoring === "context_check") {
@@ -339,9 +421,9 @@ async function runProbes(options) {
                     method: "POST",
                     headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
                     body: JSON.stringify({ model: modelId, messages: [{ role: "user", content: message }], max_tokens: 256, stream: false }),
-                    signal: AbortSignal.timeout(timeoutMs),
+                    signal: options.signal ? AbortSignal.any([AbortSignal.timeout(timeoutMs), options.signal]) : AbortSignal.timeout(timeoutMs),
                 });
-                const j = await r.json();
+                const j = await (0, response_reader_js_1.readChatJson)(r);
                 return j.choices?.[0]?.message?.content ?? "";
             };
             try {
@@ -352,11 +434,9 @@ async function runProbes(options) {
             }
             catch (e) {
                 result = { probeId: probe.id, label: probe.label, group: probe.group, neutral: probe.neutral ?? false,
-                    status: "error", passed: null, passReason: null, ttftMs: null, durationMs: null, inputTokens: null, outputTokens: null, tps: null, response: null, error: e.message?.slice(0, 300) ?? "Unknown error" };
+                    status: "error", passed: null, passReason: null, ttftMs: null, durationMs: null, inputTokens: null, outputTokens: null, tps: null, response: null, error: formatFetchError(e) };
             }
-            results.push(result);
-            onProgress?.(result, idx, probes.length);
-            continue;
+            return result;
         }
         // ── Standard probes (stream or non-stream) ────────────────────────────
         const startTime = Date.now();
@@ -416,16 +496,14 @@ async function runProbes(options) {
                     max_tokens: maxTokens,
                     temperature: isExact ? 0 : 0.3,
                 }),
-                signal: AbortSignal.timeout(timeoutMs),
+                signal: options.signal ? AbortSignal.any([AbortSignal.timeout(timeoutMs), options.signal]) : AbortSignal.timeout(timeoutMs),
             });
             if (!res.ok) {
                 const errText = await res.text();
                 result = { probeId: probe.id, label: probe.label, group: probe.group, neutral: probe.neutral ?? false,
                     status: "error", passed: null, passReason: null, ttftMs: null, durationMs: Date.now() - startTime,
                     inputTokens: null, outputTokens: null, tps: null, response: null, error: `HTTP ${res.status}: ${errText.slice(0, 200)}` };
-                results.push(result);
-                onProgress?.(result, idx, probes.length);
-                continue;
+                return result;
             }
             // Capture response headers
             res.headers.forEach((val, key) => { responseHeaders[key.toLowerCase()] = val; });
@@ -463,7 +541,7 @@ async function runProbes(options) {
                 }
             }
             else {
-                const data = await res.json();
+                const data = await (0, response_reader_js_1.readChatJson)(res);
                 fullText = data.choices?.[0]?.message?.content ?? "";
                 inputTokens = data.usage?.prompt_tokens ?? null;
                 outputTokens = data.usage?.completion_tokens ?? null;
@@ -480,9 +558,7 @@ async function runProbes(options) {
                     passReason: inflation
                         ? (inflation.detected ? `Token inflation detected: prompt_tokens=${inflation.actualPromptTokens} (threshold: ${token_inflation_js_1.TOKEN_INFLATION_THRESHOLD}) — probable hidden system prompt injection` : `No inflation: prompt_tokens=${inflation.actualPromptTokens}`)
                         : "Token count not available" };
-                results.push(result);
-                onProgress?.(result, idx, probes.length);
-                continue;
+                return result;
             }
             // ── sse_compliance ───────────────────────────────────────────────────
             if (probe.scoring === "sse_compliance") {
@@ -494,9 +570,7 @@ async function runProbes(options) {
                     passReason: compliance.passed
                         ? `SSE format OK (${compliance.dataLines} chunks, [DONE] confirmed)${compliance.warning ? ` — ${compliance.missingChoicesCount} chunks missing choices field` : ""}`
                         : compliance.issues.join("; ") };
-                results.push(result);
-                onProgress?.(result, idx, probes.length);
-                continue;
+                return result;
             }
             // ── Auto-scoreable (exact_match, keyword_match, header_check, exact_response) ─
             const autoResult = (0, probe_suite_js_1.autoScore)(probe, fullText, responseHeaders, canaryOverride);
@@ -538,10 +612,35 @@ async function runProbes(options) {
             result = { probeId: probe.id, label: probe.label, group: probe.group, neutral: probe.neutral ?? false,
                 status: "error", passed: null, passReason: null, ttftMs: null, durationMs: null,
                 inputTokens: null, outputTokens: null, tps: null, response: null,
-                error: (err.message ?? "Unknown error").slice(0, 300) };
+                error: formatFetchError(err) };
         }
-        results.push(result);
-        onProgress?.(result, idx, probes.length);
+        return result;
+    };
+    if (probes.length > 0) {
+        const workerCount = Math.min(Math.max(1, Math.min(10, Math.floor(concurrency))), probes.length);
+        const orderedResults = new Array(probes.length);
+        let nextIndex = 0;
+        let completedCount = 0;
+        const workers = Array.from({ length: workerCount }, async () => {
+            while (true) {
+                if (options.signal?.aborted)
+                    break;
+                const current = nextIndex++;
+                if (current >= probes.length)
+                    break;
+                const res = await executeProbe(probes[current]);
+                if (options.signal?.aborted)
+                    break;
+                orderedResults[current] = res;
+                completedCount++;
+                onProgress?.(res, completedCount, probes.length);
+            }
+        });
+        await Promise.all(workers);
+        for (const r of orderedResults) {
+            if (r)
+                results.push(r);
+        }
     }
     // ── Identity Phase ────────────────────────────────────────────────────────
     let identityAssessment;
@@ -610,6 +709,81 @@ async function runProbes(options) {
             };
         }
     }
+    // ── Identity signals (v0.12.0 + v0.13.0 Gemini native) ───────────────────
+    const ip = options.identityProbes;
+    const anthropicEp = ip?.anthropicBaseUrl ? { baseUrl: ip.anthropicBaseUrl, apiKey: ip.anthropicApiKey ?? apiKey } : null;
+    const geminiEp = ip?.geminiBaseUrl ? { baseUrl: ip.geminiBaseUrl, apiKey: ip.geminiApiKey ?? apiKey } : null;
+    let identitySignals;
+    if (!options.signal?.aborted) {
+        try {
+            identitySignals = await (0, run_js_1.collectIdentitySignals)(results, {
+                active: ip?.active === true,
+                modelId,
+                claimedModel: options.claimedModel,
+                openai: { baseUrl, apiKey },
+                anthropic: anthropicEp,
+                gemini: geminiEp,
+                onStageProgress,
+            });
+            if (identitySignals?.geminiNative?.capturedCalls) {
+                for (const c of identitySignals.geminiNative.capturedCalls) {
+                    upstreamObservations.push({
+                        protocol: "gemini",
+                        status: c.status,
+                        headers: c.headers,
+                        rawBody: c.rawBody,
+                        json: c.json,
+                        source: `gemini_native:${c.probeId}`,
+                    });
+                }
+            }
+        }
+        catch { /* identity signals are additive — never fail the run */ }
+    }
+    // ── Upstream cloud provider source detection (v0.13.0) ───────────────────
+    let upstreamSource;
+    if (!options.signal?.aborted) {
+        try {
+            onStageProgress?.("upstream_source", "正在分析上游云厂商指纹与边界报错...");
+            upstreamSource = await (0, index_js_1.detectUpstreamSource)({
+                observations: upstreamObservations,
+                active: options.upstreamProbe ?? (ip?.active === true),
+                modelId,
+                openai: { baseUrl, apiKey },
+                anthropic: anthropicEp,
+                gemini: geminiEp,
+            });
+            if (upstreamSource) {
+                onStageProgress?.("upstream_source", `上游云厂商判定: ${upstreamSource.provider} (置信度 ${Math.round(upstreamSource.confidence * 100)}%)`);
+            }
+        }
+        catch { /* upstream detection is additive — never fail the run */ }
+    }
+    // ── Anti-dilution 11-part suite (v0.16.0) ────────────────────────────────
+    let antiDilution;
+    if (options.antiDilution && !options.signal?.aborted) {
+        try {
+            const refs = options.antiDilutionRefs;
+            const defaultAiStudioBase = ["https:/", "generativelanguage" + ".googleapis" + ".com", "v1beta"].join("/");
+            const refAiStudio = refs?.aiStudioApiKey
+                ? { baseUrl: refs.aiStudioBaseUrl?.trim() || defaultAiStudioBase, apiKey: refs.aiStudioApiKey.trim() }
+                : null;
+            const refVertex = refs?.vertexBaseUrl && refs?.vertexApiKey
+                ? { baseUrl: refs.vertexBaseUrl.trim(), apiKey: refs.vertexApiKey.trim() }
+                : null;
+            antiDilution = await (0, anti_dilution_js_1.runAntiDilutionSuite)({
+                modelId,
+                openai: { baseUrl, apiKey },
+                gemini: geminiEp,
+                refAiStudio,
+                refVertex,
+                timeoutMs,
+                onStageProgress,
+                signal: options.signal,
+            });
+        }
+        catch { /* anti-dilution suite is additive — never fail the run */ }
+    }
     // ── Finalize ──────────────────────────────────────────────────────────────
     const completedAt = new Date().toISOString();
     const { low, high } = (0, probe_score_js_1.computeProbeScore)(results.map(r => ({ status: r.status, passed: r.passed, neutral: r.neutral })));
@@ -617,8 +791,10 @@ async function runProbes(options) {
     const totalOut = results.reduce((s, r) => s + (r.outputTokens ?? 0), 0);
     return {
         baseUrl,
+        geminiBaseUrl: geminiEp?.baseUrl,
         modelId,
         claimedModel: options.claimedModel,
+        maskedApiKey: maskApiKey(apiKey),
         startedAt,
         completedAt,
         score: low,
@@ -626,7 +802,11 @@ async function runProbes(options) {
         totalInputTokens: totalIn > 0 ? totalIn : null,
         totalOutputTokens: totalOut > 0 ? totalOut : null,
         results,
+        preflight,
         identityAssessment,
+        identitySignals,
+        upstreamSource,
+        antiDilution,
     };
 }
 //# sourceMappingURL=runner.js.map

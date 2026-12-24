@@ -4,6 +4,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.parseJudgeIdentityResult = parseJudgeIdentityResult;
 exports.buildJudgeIdentityPrompt = buildJudgeIdentityPrompt;
 exports.judgeFingerprint = judgeFingerprint;
+const response_reader_js_1 = require("./response-reader.js");
 const KNOWN_FAMILIES = ["anthropic", "openai", "google", "qwen", "meta", "mistral", "deepseek"];
 /** Parse LLM judge response. Returns null on failure. */
 function parseJudgeIdentityResult(text) {
@@ -88,7 +89,7 @@ async function judgeFingerprint(responses, judgeBaseUrl, judgeApiKey, judgeModel
         });
         if (!res.ok)
             return { scores: [], result: null, costUsd: null };
-        const data = await res.json();
+        const data = await (0, response_reader_js_1.readChatJson)(res);
         const text = data.choices?.[0]?.message?.content ?? "";
         const costUsd = typeof data.usage?.cost === "number" ? data.usage.cost : null;
         const result = parseJudgeIdentityResult(text);

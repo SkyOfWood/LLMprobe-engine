@@ -78,6 +78,7 @@ describe("Lightweight local Web UI server", () => {
     let runnerCalls = 0;
     const { server, port } = await startWebServer({
       port: 0,
+      historyDir: null,
       preflightChecker: async (opts) => ({
         ok: opts.baseUrl !== "dead.local/v1",
         checks: [
@@ -126,6 +127,7 @@ describe("Lightweight local Web UI server", () => {
     const html = await requestLocal(port, "GET", "/");
     expect(html.status).toBe(200);
     expect(html.text).toContain("测试连通性");
+    expect(html.text).toContain("历史检测记录");
     const scriptMatch = html.text.match(/<script>([\s\S]*?)<\/script>/);
     expect(scriptMatch).toBeTruthy();
     expect(() => new Function(scriptMatch![1]!)).not.toThrow();
@@ -165,5 +167,25 @@ describe("Lightweight local Web UI server", () => {
     expect(streamOk.text).toContain('"type":"done"');
     expect(streamOk.text).not.toContain(secretKey);
     expect(runnerCalls).toBe(1);
+
+    // History records: saved automatically, never leaks secretKey, supports get/delete & blocks path traversal
+    const histList = await requestLocal(port, "GET", "/api/history");
+    expect(histList.status).toBe(200);
+    const items = JSON.parse(histList.text).items as Array<{ id: string; modelId: string; baseUrl: string }>;
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ modelId: "gemini-4-neon", baseUrl: "relay.local/v1" });
+
+    const histGet = await requestLocal(port, "GET", `/api/history/${items[0]!.id}`);
+    expect(histGet.status).toBe(200);
+    expect(histGet.text).not.toContain(secretKey);
+    expect(JSON.parse(histGet.text).payload.report.modelId).toBe("gemini-4-neon");
+
+    const traversal = await requestLocal(port, "GET", "/api/history/..%2Fpackage.json");
+    expect(traversal.status).toBe(400);
+
+    const histDel = await requestLocal(port, "DELETE", `/api/history/${items[0]!.id}`);
+    expect(histDel.status).toBe(200);
+    const histAfter = await requestLocal(port, "GET", "/api/history");
+    expect(JSON.parse(histAfter.text).items).toHaveLength(0);
   });
 });

@@ -6,6 +6,7 @@
 // Verdict: healthy (≥80%), degraded (≥50%), failed (<50%), error.
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.runCanary = runCanary;
+const response_reader_js_1 = require("./response-reader.js");
 const canary_bench_js_1 = require("./canary-bench.js");
 async function runCanary(input) {
     const timeoutMs = input.timeoutMs ?? 60000;
@@ -37,7 +38,7 @@ async function runCanary(input) {
                 details.push({ ...(0, canary_bench_js_1.scoreCanaryAnswer)(item, null), latencyMs });
                 continue;
             }
-            const data = await res.json();
+            const data = await (0, response_reader_js_1.readChatJson)(res);
             if (!servedModel && typeof data.model === "string")
                 servedModel = data.model;
             const actual = data.choices?.[0]?.message?.content ?? null;

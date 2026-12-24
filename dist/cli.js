@@ -42,6 +42,10 @@ const probe_suite_js_1 = require("./probe-suite.js");
 const proxy_server_js_1 = require("./proxy-server.js");
 const proxy_log_store_js_1 = require("./proxy-log-store.js");
 const proxy_analyzer_js_1 = require("./proxy-analyzer.js");
+const describe_js_1 = require("./identity-signals/describe.js");
+const index_js_1 = require("./upstream-source/index.js");
+const anti_dilution_js_1 = require("./anti-dilution.js");
+const web_server_js_1 = require("./web-server.js");
 const fs = __importStar(require("fs"));
 const path = __importStar(require("path"));
 const PASS_ICON = "✓";
@@ -77,7 +81,7 @@ const program = new commander_1.Command();
 program
     .name("bazaarlink-probe")
     .description("Run OpenAI-compatible API quality & integrity probes")
-    .version("0.11.0");
+    .version("0.12.0");
 program
     .command("run")
     .description("Run the full probe suite against an endpoint")
@@ -95,6 +99,19 @@ program
     .option("--judge-model <id>", "Judge model ID")
     .option("--judge-threshold <n>", "Judge score threshold 1-10 (default: 7)", "7")
     .option("--claimed-model <model>", "Model name the vendor claims — used for identity verification")
+    .option("--identity-probes", "Also send the small active identity requests chosen by the claim (Claude / GPT / Gemini)", false)
+    .option("--anthropic-base-url <url>", "Anthropic Messages endpoint for the Claude identity requests")
+    .option("--anthropic-api-key <key>", "Key for --anthropic-base-url (default: --api-key)")
+    .option("--gemini-base-url <url>", "Google Gemini native endpoint for Gemini 4 deep protocol probes")
+    .option("--gemini-api-key <key>", "Key for --gemini-base-url (default: --api-key)")
+    .option("--upstream-probe", "Also send harmless boundary error probes for upstream cloud provider detection", false)
+    .option("--concurrency <n>", "Number of concurrent probe requests (1-10, default: 5)", "5")
+    .option("--groups <list>", "Comma-separated probe groups to run (quality,security,integrity,identity,submodel)")
+    .option("--skip-base-probes", "Skip OpenAI base probes and run only active identity / native + upstream probes", false)
+    .option("--anti-dilution", "Run the 8-part relay anti-dilution verification suite", false)
+    .option("--ref-aistudio-key <key>", "Official Google AI Studio API key for cross-source thoughtSignature replay")
+    .option("--ref-vertex-url <url>", "Official Vertex AI Gemini base URL for cross-source thoughtSignature replay")
+    .option("--ref-vertex-key <key>", "Official Vertex AI API key for cross-source thoughtSignature replay")
     .option("--quiet", "Suppress per-probe progress output", false)
     .action(async (opts) => {
     const timeoutMs = parseInt(opts.timeout, 10) || 180000;
@@ -168,9 +185,26 @@ program
         modelId: opts.model,
         includeOptional: opts.includeOptional,
         timeoutMs,
+        concurrency: parseInt(opts.concurrency, 10) || 5,
+        selectedGroups: opts.groups ? opts.groups.split(",").map((s) => s.trim()).filter(Boolean) : undefined,
+        skipBaseProbes: opts.skipBaseProbes,
+        antiDilution: opts.antiDilution,
+        antiDilutionRefs: {
+            aiStudioApiKey: opts.refAistudioKey,
+            vertexBaseUrl: opts.refVertexUrl,
+            vertexApiKey: opts.refVertexKey,
+        },
         judge,
         baseline,
         claimedModel: opts.claimedModel,
+        identityProbes: {
+            active: opts.identityProbes || Boolean(opts.geminiBaseUrl || opts.anthropicBaseUrl),
+            anthropicBaseUrl: opts.anthropicBaseUrl,
+            anthropicApiKey: opts.anthropicApiKey,
+            geminiBaseUrl: opts.geminiBaseUrl,
+            geminiApiKey: opts.geminiApiKey,
+        },
+        upstreamProbe: opts.upstreamProbe || opts.identityProbes || Boolean(opts.geminiBaseUrl || opts.anthropicBaseUrl),
         onProgress: (result, index, total) => {
             if (!opts.quiet) {
                 const ic = icon(result);
@@ -217,6 +251,28 @@ program
                 console.error(`  Risk flags: ${ia.riskFlags.length} endpoint anomalies reduce confidence`);
                 for (const f of ia.riskFlags.slice(0, 3))
                     console.error(`    ${WARN_ICON} ${f.slice(0, 80)}`);
+            }
+        }
+        if (report.identitySignals) {
+            const lines = (0, describe_js_1.describeIdentitySignals)(report.identitySignals);
+            if (lines.length > 0) {
+                console.error("");
+                for (const line of lines)
+                    console.error(`  ${line}`);
+            }
+        }
+        if (report.upstreamSource) {
+            const lines = (0, index_js_1.describeUpstreamSource)(report.upstreamSource);
+            if (lines.length > 0) {
+                console.error("");
+                for (const line of lines)
+                    console.error(`  ${line}`);
+            }
+        }
+        if (report.antiDilution) {
+            console.error("");
+            for (const line of (0, anti_dilution_js_1.describeAntiDilution)(report.antiDilution).split("\n")) {
+                console.error(`  ${line}`);
             }
         }
         console.error(`${"─".repeat(60)}\n`);
@@ -695,6 +751,19 @@ program
     }
     const exitCode = result.verdict === "error" || result.verdict === "failed" ? 1 : 0;
     process.exit(exitCode);
+});
+// ── web command ───────────────────────────────────────────────────────────────
+program
+    .command("web")
+    .description("Start the lightweight local Web UI dashboard (API keys stay in memory only)")
+    .option("--host <host>", "Bind host", "127.0.0.1")
+    .option("--port <port>", "Bind port", "3000")
+    .action(async (opts) => {
+    const port = parseInt(opts.port, 10) || 3000;
+    const { host, port: actualPort } = await (0, web_server_js_1.startWebServer)({ host: opts.host, port });
+    console.error(`\nBazaarLink Probe Engine — Web UI`);
+    console.error(`  Listening : ${host}:${actualPort}`);
+    console.error(`  Security  : API keys are kept strictly in memory and never written to disk.\n`);
 });
 program.parse();
 //# sourceMappingURL=cli.js.map

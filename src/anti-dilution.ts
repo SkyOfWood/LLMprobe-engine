@@ -17,7 +17,7 @@
 
 import * as crypto from "crypto";
 import type { CallLike } from "./identity-signals/common.js";
-import { sendGeminiGenerateContent, sendOpenaiChat, type Endpoint } from "./identity-signals/transport.js";
+import { buildGeminiGenerateContentUrl, sendGeminiGenerateContent, sendOpenaiChat, type Endpoint } from "./identity-signals/transport.js";
 
 export type AntiDilutionCheckId =
   | "multi_sample_drift"
@@ -35,6 +35,39 @@ export type AntiDilutionCheckId =
 export type AntiDilutionVerdict = "pass" | "warning" | "fail" | "skipped";
 export type EvidenceTier = "cryptographic" | "protocol" | "behavioral";
 export type CheckSeverity = "critical" | "major" | "info";
+export type ModelFamily = "gemini" | "openai" | "claude" | "generic";
+
+export function detectModelFamily(modelId: string): ModelFamily {
+  const s = (modelId || "").toLowerCase();
+  if (/(^|[/:_-])gemini\b|gemini-\d/.test(s)) return "gemini";
+  if (/(^|[/:_-])claude\b|claude-/.test(s)) return "claude";
+  if (/(^|[/:_-])(gpt-|o1|o3|o4|chatgpt)/.test(s)) return "openai";
+  return "generic";
+}
+
+export interface HttpExchangeTrace {
+  /** Human-readable label for this exchange (e.g. "Gemini 原生请求" or "OpenAI 流式请求"). */
+  label?: string;
+  protocol: "openai" | "gemini" | "openai_stream";
+  method: "POST";
+  url: string;
+  /** Sanitized request headers (API keys always masked). */
+  requestHeaders: Record<string, string>;
+  /** Sanitized & bounded request JSON body. */
+  requestBody: unknown;
+  /** Observed HTTP status code (null on timeout / network error). */
+  responseStatus: number | null;
+  responseOk: boolean;
+  durationMs: number;
+  /** Sanitized response headers (sensitive headers stripped). */
+  responseHeaders?: Record<string, string>;
+  /** Sanitized & bounded parsed JSON response body. */
+  responseBody?: unknown;
+  /** Raw response text excerpt when body is non-JSON or SSE stream. */
+  responseRaw?: string;
+  /** Transport error message if no HTTP response was received. */
+  error?: string;
+}
 
 export interface AuditableEvidence {
   /** Official specification or expected genuine behavior. */
@@ -47,6 +80,12 @@ export interface AuditableEvidence {
   httpStatus?: number | null;
   /** Sanitized response excerpt (truncated, no secrets). */
   rawSnippet?: string;
+  /** Sanitized, directly runnable curl example for manual reproduction (never includes real API key). */
+  reproCurl?: string;
+  /** Plain-language guide explaining what to look for when re-running the curl command. */
+  reproGuide?: string;
+  /** Sanitized request/response traces captured during this check for drawer inspection. */
+  exchanges?: HttpExchangeTrace[];
 }
 
 export interface AntiDilutionCheckResult {
@@ -62,9 +101,28 @@ export interface AntiDilutionCheckResult {
   metrics: Record<string, unknown>;
 }
 
+export type ProtocolTranslationDirection =
+  | "none"
+  | "gemini_to_openai"
+  | "openai_to_gemini"
+  | "bidirectional"
+  | "openai_to_anthropic";
+
+export interface ProtocolTranslationAnalysis {
+  direction: ProtocolTranslationDirection;
+  entryProtocols: Array<"openai" | "gemini">;
+  inferredUpstreamProtocol: "openai" | "gemini" | "anthropic" | "unknown";
+  isExpectedForModel: boolean;
+  label: string;
+  summary: string;
+  signals: string[];
+}
+
 export interface AntiDilutionReport {
   v: 2;
+  modelFamily: ModelFamily;
   verdict: "clean" | "suspicious" | "diluted" | "insufficient";
+  confidenceLevel: "high" | "medium" | "low";
   /** True when at least one critical-severity hard check failed (locks verdict to diluted). */
   cappedByCritical: boolean;
   criticalFailedCount: number;
@@ -72,6 +130,14 @@ export interface AntiDilutionReport {
   warningCount: number;
   failedCount: number;
   skippedCount: number;
+  /** Detected relay gateway software from passive HTTP response headers (e.g. New-API v1.0.36). */
+  gatewayDetected?: string;
+  /** True when native /v1beta endpoint was observed translating to OpenAI chat internally. */
+  protocolTranslated?: boolean;
+  /** Observed encrypted reasoning format (e.g. "google-gemini-v1") in OpenAI reasoning_details. */
+  encryptedReasoningFormat?: string;
+  /** Detailed bidirectional protocol-translation analysis (OpenAI->Gemini, Gemini->OpenAI, etc.). */
+  protocolAnalysis?: ProtocolTranslationAnalysis;
   checks: AntiDilutionCheckResult[];
 }
 
@@ -91,6 +157,8 @@ export interface OpenAiStreamCallLike {
   totalReasoningLen: number;
   error?: string;
   rawSnippet?: string;
+  headers?: Record<string, string>;
+  rawBody?: string;
 }
 
 export interface AntiDilutionOptions {
@@ -126,11 +194,14 @@ interface CapturedCall {
   protocol: "openai" | "gemini";
   status: number | null;
   json: unknown;
+  trace?: HttpExchangeTrace;
 }
 
 interface ParsedOpenAiReply {
   content: string;
   reasoning: string;
+  hasEncryptedReasoning: boolean;
+  reasoningFormat: string | null;
   finishReason: string | null;
   model: string | null;
   systemFingerprint: string | null;
@@ -151,6 +222,8 @@ interface ParsedGeminiReply {
   candidatesTokens: number | null;
   thoughtsTokens: number | null;
   cachedTokens: number | null;
+  translatedFromOpenAi: boolean;
+  fallbackReasoningTokens: number | null;
 }
 
 function asObj(v: unknown): Record<string, unknown> | null {
@@ -208,6 +281,19 @@ function parseOpenAiReply(call: CallLike): ParsedOpenAiReply {
     numOrNull(usage?.cached_tokens) ??
     numOrNull(usage?.cache_read_input_tokens);
 
+  const rawReasoningDetails = Array.isArray(msg?.reasoning_details) ? msg.reasoning_details : [];
+  let hasEncryptedReasoning = false;
+  let reasoningFormat: string | null = null;
+  for (const rd of rawReasoningDetails) {
+    const rdObj = asObj(rd);
+    if (!rdObj) continue;
+    if (rdObj.type === "reasoning.encrypted" || typeof rdObj.data === "string" || typeof rdObj.signature === "string") {
+      hasEncryptedReasoning = true;
+    }
+    const fmt = strOrNull(rdObj.format);
+    if (fmt && !reasoningFormat) reasoningFormat = fmt;
+  }
+
   return {
     content: typeof msg?.content === "string" ? msg.content : "",
     reasoning:
@@ -216,6 +302,8 @@ function parseOpenAiReply(call: CallLike): ParsedOpenAiReply {
         : typeof msg?.reasoning === "string"
           ? msg.reasoning
           : "",
+    hasEncryptedReasoning,
+    reasoningFormat,
     finishReason: strOrNull(first?.finish_reason),
     model: strOrNull(j?.model),
     systemFingerprint: strOrNull(j?.system_fingerprint),
@@ -251,6 +339,12 @@ function parseGeminiReply(call: CallLike): ParsedGeminiReply {
   }
 
   const um = asObj(j?.usageMetadata);
+  const bu = asObj(um?.billing_usage);
+  const translatedFromOpenAi = Boolean(bu && (bu.source === "oai_chat" || bu.semantic === "openai"));
+  const oaiU = asObj(bu?.openai_usage);
+  const oaiCompDetails = asObj(oaiU?.completion_tokens_details);
+  const fallbackReasoningTokens = numOrNull(oaiCompDetails?.reasoning_tokens);
+
   return {
     text,
     thoughtText,
@@ -261,6 +355,8 @@ function parseGeminiReply(call: CallLike): ParsedGeminiReply {
     candidatesTokens: numOrNull(um?.candidatesTokenCount),
     thoughtsTokens: numOrNull(um?.thoughtsTokenCount),
     cachedTokens: numOrNull(um?.cachedContentTokenCount),
+    translatedFromOpenAi,
+    fallbackReasoningTokens,
   };
 }
 
@@ -559,6 +655,7 @@ async function runConcurrencyFallback(
 // ── 3. Reasoning depth step-up / parameter-stripping detection ───────────────
 async function runReasoningStepUp(
   modelId: string,
+  modelFamily: ModelFamily,
   timeoutMs: number,
   sendOpenai: (body: Record<string, unknown>, timeoutMs: number) => Promise<CallLike>,
   sendGemini: ((body: Record<string, unknown>, timeoutMs: number) => Promise<CallLike>) | null,
@@ -567,7 +664,7 @@ async function runReasoningStepUp(
   const puzzle =
     "How many 4-digit integers between 1000 and 9999 have strictly increasing digits AND are divisible by 3? Show only the final integer answer.";
 
-  if (sendGemini) {
+  if (sendGemini && modelFamily === "gemini") {
     const levels: Array<"LOW" | "HIGH" | "XHIGH"> = ["LOW", "HIGH", "XHIGH"];
     const observations = await Promise.all(
       levels.map(async (level) => {
@@ -588,6 +685,8 @@ async function runReasoningStepUp(
           ok: call.ok,
           status: call.status,
           thoughtsTokens: parsed?.thoughtsTokens ?? null,
+          fallbackReasoningTokens: parsed?.fallbackReasoningTokens ?? null,
+          translatedFromOpenAi: Boolean(parsed?.translatedFromOpenAi),
           durationMs: call.durationMs ?? 0,
         };
       }),
@@ -597,7 +696,9 @@ async function runReasoningStepUp(
     const low = observations.find((o) => o.level === "LOW");
     const high = observations.find((o) => o.level === "HIGH");
     const xhigh = observations.find((o) => o.level === "XHIGH");
-    const obsLine = observations.map((o) => `${o.level}:HTTP${o.status ?? "超时"}(${o.thoughtsTokens ?? 0}tok/${o.durationMs}ms)`).join(" | ");
+    const obsLine = observations
+      .map((o) => `${o.level}:HTTP${o.status ?? "超时"}(${o.thoughtsTokens ?? 0}tok${o.fallbackReasoningTokens ? `/oai_r=${o.fallbackReasoningTokens}` : ""}/${o.durationMs}ms)`)
+      .join(" | ");
 
     if (!low?.ok || !high?.ok) {
       return {
@@ -621,15 +722,26 @@ async function runReasoningStepUp(
     const top = xhigh?.ok ? xhigh : high;
     const lowTok = low.thoughtsTokens ?? 0;
     const topTok = top.thoughtsTokens ?? 0;
+    const anyTranslated = observations.some((o) => o.translatedFromOpenAi);
+    const maxFallbackReasoning = Math.max(...observations.map((o) => o.fallbackReasoningTokens ?? 0));
     const tokenRatio = lowTok > 0 ? Number((topTok / lowTok).toFixed(2)) : (topTok > 0 ? 99 : 1);
     const timeRatio = low.durationMs > 0 ? Number((top.durationMs / low.durationMs).toFixed(2)) : 1;
 
     let verdict: AntiDilutionVerdict = "pass";
+    let severity: CheckSeverity = "major";
+    let evidenceTier: EvidenceTier = "behavioral";
     let summary = `思考深度随档位真实递增：LOW(${lowTok} tok / ${low.durationMs}ms) → ${top.level}(${topTok} tok / ${top.durationMs}ms)。`;
 
-    if (lowTok === 0 && topTok === 0) {
+    if (lowTok === 0 && topTok === 0 && anyTranslated && maxFallbackReasoning > 0) {
+      verdict = "warning";
+      severity = "major";
+      evidenceTier = "protocol";
+      summary = `检测到真实思考消耗（OpenAI 底层 reasoning_tokens≈${maxFallbackReasoning}），但 /v1beta 被中转转译为 OpenAI 协议导致 thoughtsTokenCount 归零且 thinkingLevel 未透传（非假模型，属协议转译功能降级）。`;
+    } else if (lowTok === 0 && topTok === 0) {
       verdict = "fail";
-      summary = `所有档位 thoughtsTokenCount 均为 0，疑似非思考模型冒充或中转站彻底剥离了 thinkingConfig。`;
+      severity = "critical";
+      evidenceTier = "protocol";
+      summary = `所有档位 thoughtsTokenCount 均为 0 且无底层思考 token，疑似非思考模型冒充或中转站彻底剥离了 thinkingConfig。`;
     } else if (tokenRatio < 1.2 && timeRatio < 1.25 && topTok <= lowTok + 80) {
       verdict = "warning";
       summary = `LOW(${lowTok} tok) 与 ${top.level}(${topTok} tok) 思考消耗几乎无差异（倍率 ${tokenRatio}x），疑似中转站忽略或锁死了 thinkingLevel 参数。`;
@@ -639,8 +751,8 @@ async function runReasoningStepUp(
       id: "reasoning_step_up",
       label: "推理档位单调性（防参数剥离）",
       protocol: "gemini",
-      evidenceTier: lowTok === 0 && topTok === 0 ? "protocol" : "behavioral",
-      severity: lowTok === 0 && topTok === 0 ? "critical" : "major",
+      evidenceTier,
+      severity,
       verdict,
       summary,
       durationMs,
@@ -649,11 +761,11 @@ async function runReasoningStepUp(
         expected: "thoughtsTokenCount > 0 且高档位显著高于低档位",
         observed: obsLine,
       },
-      metrics: { observations, tokenRatio, timeRatio },
+      metrics: { observations, tokenRatio, timeRatio, protocolTranslated: anyTranslated, maxFallbackReasoning },
     };
   }
 
-  // OpenAI fallback using reasoning_effort: low vs high (in parallel)
+  // OpenAI / Claude / Generic path using reasoning_effort: low vs high (in parallel)
   const [lowCall, highCall] = await Promise.all([
     sendOpenai({ model: modelId, messages: [{ role: "user", content: puzzle }], reasoning_effort: "low", max_tokens: 2048, stream: false }, timeoutMs),
     sendOpenai({ model: modelId, messages: [{ role: "user", content: puzzle }], reasoning_effort: "high", max_tokens: 2048, stream: false }, timeoutMs),
@@ -665,6 +777,29 @@ async function runReasoningStepUp(
   const lowMetric = lowParsed?.reasoningTokens ?? lowParsed?.completionTokens ?? 0;
   const highMetric = highParsed?.reasoningTokens ?? highParsed?.completionTokens ?? 0;
   const obsLine = `low:HTTP${lowCall.status ?? "err"}(${lowMetric}tok/${lowCall.durationMs ?? 0}ms) | high:HTTP${highCall.status ?? "err"}(${highMetric}tok/${highCall.durationMs ?? 0}ms)`;
+
+  // Non-reasoning models (e.g. gpt-4o, gpt-4.1, claude-3.5) legitimately return HTTP 400 for reasoning_effort
+  if ((lowCall.status === 400 || lowCall.status === 422) && (highCall.status === 400 || highCall.status === 422)) {
+    const looksNonReasoning = !/(o1|o3|o4|gpt-5|gpt-6|thinking|reasoner|r1|gemini-2\.5|gemini-3|gemini-4|claude-3-7|claude-sonnet-4|claude-opus-4)/i.test(modelId);
+    if (looksNonReasoning) {
+      return {
+        id: "reasoning_step_up",
+        label: "推理档位单调性（防参数剥离）",
+        protocol: "openai",
+        evidenceTier: "behavioral",
+        severity: "info",
+        verdict: "skipped",
+        summary: `目标模型 ${modelId} 属于非推理档位模型，上游正常拒收 reasoning_effort 参数（HTTP ${lowCall.status}），自动跳过此项。`,
+        durationMs,
+        evidence: {
+          requestSummary: "尝试对比 reasoning_effort=low 与 high",
+          expected: "非思考模型拒收 reasoning_effort 属正常行为",
+          observed: obsLine,
+        },
+        metrics: { skipped: true, lowStatus: lowCall.status, highStatus: highCall.status },
+      };
+    }
+  }
 
   if (!lowCall.ok || !highCall.ok) {
     return {
@@ -899,19 +1034,30 @@ async function runThinkingStarvation(
     roomy!.content.trim() === "" &&
     (roomy!.completionTokens ?? 0) >= 500;
 
-  const exposesReasoning = Boolean(tight?.reasoning || roomy?.reasoning);
+  const exposesReasoningText = Boolean(tight?.reasoning || roomy?.reasoning);
+  const exposesEncryptedReasoning = Boolean(tight?.hasEncryptedReasoning || roomy?.hasEncryptedReasoning);
+  const reasoningFormat = roomy?.reasoningFormat ?? tight?.reasoningFormat ?? null;
+  const exposesReasoning = exposesReasoningText || exposesEncryptedReasoning;
 
   let verdict: AntiDilutionVerdict = "pass";
   let summary = "";
 
   if (roomyStarved) {
     verdict = "fail";
-    summary = `即使 max_tokens=1024 时正文 content 仍为空（已耗 ${roomy?.completionTokens} tok，reasoning_content ${exposesReasoning ? "已暴露" : "被吞掉"}），该中转在 OpenAI 协议下存在严重思考截断缺陷。`;
+    summary = `即使 max_tokens=1024 时正文 content 仍为空（已耗 ${roomy?.completionTokens} tok，思考字段${exposesReasoning ? "已暴露" : "被吞掉"}），该中转在 OpenAI 协议下存在严重思考截断缺陷。`;
   } else if (tightStarved && !exposesReasoning) {
     verdict = "warning";
-    summary = `max_tokens=96 时思考过程吃光配额导致正文为空且未拆分返回 reasoning_content（max_tokens=1024 时恢复正常输出“${roomy?.content.trim().slice(0, 20)}”），建议调用时调大 max_tokens 或改走原生协议。`;
+    summary = `max_tokens=96 时思考过程吃光配额导致正文为空且未拆分返回 reasoning_content / reasoning_details（max_tokens=1024 时恢复正常输出“${roomy?.content.trim().slice(0, 20)}”），建议调用时调大 max_tokens 或改走原生协议。`;
+  } else if (tightStarved && exposesEncryptedReasoning) {
+    verdict = "pass";
+    summary = `OpenAI 兼容层正常：max_tokens=96 时思考过程耗尽配额但正确保留了加密思考块 reasoning_details${reasoningFormat ? ` (${reasoningFormat})` : ""}，max_tokens=1024 正常输出“${roomy?.content.trim().slice(0, 20)}”。`;
   } else {
-    summary = `OpenAI 兼容层正文输出正常（max_tokens=96 输出：“${tight?.content.trim().slice(0, 20) || "(空)"}”，max_tokens=1024 输出：“${roomy?.content.trim().slice(0, 20)}”，reasoning_content ${exposesReasoning ? "已正确拆分" : "未暴露"}）。`;
+    const reasoningDesc = exposesReasoningText
+      ? "reasoning_content 已明文拆分"
+      : exposesEncryptedReasoning
+        ? `reasoning_details 已加密保留${reasoningFormat ? ` (${reasoningFormat})` : ""}`
+        : "未暴露";
+    summary = `OpenAI 兼容层正文输出正常（max_tokens=96 输出：“${tight?.content.trim().slice(0, 20) || "(空)"}”，max_tokens=1024 输出：“${roomy?.content.trim().slice(0, 20)}”，思考字段：${reasoningDesc}）。`;
   }
 
   return {
@@ -925,13 +1071,15 @@ async function runThinkingStarvation(
     durationMs,
     evidence: {
       requestSummary: "OpenAI 兼容层对比 max_tokens=96 与 1024",
-      expected: "输出正确正文，若含思考过程应独立拆分 reasoning_content",
-      observed: `96tok: content="${tight?.content.trim().slice(0, 16) ?? ""}" finish=${tight?.finishReason ?? "?"} | 1024tok: content="${roomy?.content.trim().slice(0, 16) ?? ""}" reasoning_content=${exposesReasoning ? "有" : "无"}`,
+      expected: "输出正确正文，若含思考过程应独立拆分 reasoning_content 或保留 reasoning_details",
+      observed: `96tok: content="${tight?.content.trim().slice(0, 16) ?? ""}" finish=${tight?.finishReason ?? "?"} | 1024tok: content="${roomy?.content.trim().slice(0, 16) ?? ""}" reasoning=${exposesReasoningText ? "明文" : exposesEncryptedReasoning ? `加密(${reasoningFormat ?? "encrypted"})` : "无"}`,
     },
     metrics: {
-      tight: tight ? { contentLen: tight.content.length, reasoningLen: tight.reasoning.length, completionTokens: tight.completionTokens, finishReason: tight.finishReason } : null,
-      roomy: roomy ? { contentLen: roomy.content.length, reasoningLen: roomy.reasoning.length, completionTokens: roomy.completionTokens, finishReason: roomy.finishReason } : null,
+      tight: tight ? { contentLen: tight.content.length, reasoningLen: tight.reasoning.length, hasEncryptedReasoning: tight.hasEncryptedReasoning, completionTokens: tight.completionTokens, finishReason: tight.finishReason } : null,
+      roomy: roomy ? { contentLen: roomy.content.length, reasoningLen: roomy.reasoning.length, hasEncryptedReasoning: roomy.hasEncryptedReasoning, completionTokens: roomy.completionTokens, finishReason: roomy.finishReason } : null,
       exposesReasoning,
+      exposesEncryptedReasoning,
+      reasoningFormat,
     },
   };
 }
@@ -1206,12 +1354,30 @@ function buildReplayContents(firstPrompt: string, modelText: string, thoughtSign
 }
 
 async function runCrossSourceSignatureReplay(
+  modelFamily: ModelFamily,
   timeoutMs: number,
   sendGemini: ((body: Record<string, unknown>, timeoutMs: number) => Promise<CallLike>) | null,
   sendRefAiStudio: ((body: Record<string, unknown>, timeoutMs: number) => Promise<CallLike>) | null,
   sendRefVertex: ((body: Record<string, unknown>, timeoutMs: number) => Promise<CallLike>) | null,
 ): Promise<AntiDilutionCheckResult> {
   const t0 = Date.now();
+  if (modelFamily !== "gemini") {
+    return {
+      id: "cross_source_signature_replay",
+      label: "跨源思考签名回放（AI Studio vs Vertex）",
+      protocol: "gemini",
+      evidenceTier: "cryptographic",
+      severity: "info",
+      verdict: "skipped",
+      summary: `当前模型属于 ${modelFamily.toUpperCase()} 家族，非 Gemini 系列，自动跳过 Gemini 专属 thoughtSignature 验签。`,
+      durationMs: 0,
+      evidence: {
+        expected: "仅对 Gemini 系列模型执行 thoughtSignature 密码学验签",
+        observed: `已自动识别为 ${modelFamily.toUpperCase()} 模型，跳过此项`,
+      },
+      metrics: { skipped: true, reason: "non_gemini_family", modelFamily },
+    };
+  }
   if (!sendGemini) {
     return {
       id: "cross_source_signature_replay",
@@ -1263,6 +1429,26 @@ async function runCrossSourceSignatureReplay(
 
   const parsed = parseGeminiReply(seedCall);
   if (!parsed.thoughtSignature) {
+    if (parsed.translatedFromOpenAi) {
+      return {
+        id: "cross_source_signature_replay",
+        label: "跨源思考签名回放（AI Studio vs Vertex）",
+        protocol: "gemini",
+        evidenceTier: "protocol",
+        severity: "major",
+        verdict: "warning",
+        summary: "原生 /v1beta 端点未返回 thoughtSignature，但响应含 billing_usage(source=oai_chat)，说明中转站将原生协议转译为 OpenAI 通道导致签名被剥离（不代表一定是假模型，但丧失了原生签名透传能力）。",
+        durationMs: Date.now() - t0,
+        evidence: {
+          requestSummary: "请求 thinkingLevel=LOW + includeThoughts=true",
+          expected: "原生直通 Gemini 应返回服务端加密 thoughtSignature",
+          observed: "HTTP 200 缺失 thoughtSignature，且 usageMetadata.billing_usage.source=oai_chat（协议转译）",
+          httpStatus: seedCall.status,
+          rawSnippet: safeSnippet(seedCall),
+        },
+        metrics: { hasSignature: false, protocolTranslated: true },
+      };
+    }
     return {
       id: "cross_source_signature_replay",
       label: "跨源思考签名回放（AI Studio vs Vertex）",
@@ -1417,44 +1603,256 @@ async function runCrossSourceSignatureReplay(
   };
 }
 
-// ── 9. Zero-cost passive cross-provider usage leakage scan ───────────────────
-function runUsageCrossProviderLeak(captured: CapturedCall[]): AntiDilutionCheckResult {
-  const leaks: string[] = [];
+// ── Bidirectional protocol-translation & gateway architecture analyzer ───────
+function analyzeProtocolTranslation(
+  captured: CapturedCall[],
+  modelFamily: ModelFamily,
+): {
+  gatewayDetected?: string;
+  protocolTranslated: boolean;
+  encryptedReasoningFormat?: string;
+  protocolAnalysis: ProtocolTranslationAnalysis;
+} {
+  let gatewayDetected: string | undefined;
+  let encryptedReasoningFormat: string | undefined;
+  const entrySet = new Set<"openai" | "gemini">();
+  const gemToOaiSignals: string[] = [];
+  const oaiToGemSignals: string[] = [];
+  const oaiToAnthSignals: string[] = [];
 
   for (const c of captured) {
-    const j = asObj(c.json);
-    if (!j) continue;
+    entrySet.add(c.protocol);
+    const hdrs = c.trace?.responseHeaders;
+    if (hdrs && !gatewayDetected) {
+      if (hdrs["x-new-api-version"]) gatewayDetected = `New-API ${hdrs["x-new-api-version"]}`;
+      else if (hdrs["x-oneapi-request-id"]) gatewayDetected = "One-API / New-API 网关";
+      else if (hdrs["x-litellm-version"]) gatewayDetected = `LiteLLM ${hdrs["x-litellm-version"]}`;
+    }
 
-    if (c.protocol === "openai") {
-      const usage = asObj(j.usage);
-      if (!usage) continue;
-      for (const k of Object.keys(usage)) {
-        if (/^claude_cache_/i.test(k) || k === "cache_creation_input_tokens" || k === "cache_read_input_tokens") {
-          leaks.push(`OpenAI 响应 usage 中残留 Anthropic/Claude 字段 "${k}"`);
+    const j = asObj(c.json);
+    if (c.protocol === "gemini") {
+      if (hdrs && (hdrs["openai-organization"] || hdrs["openai-processing-ms"] || hdrs["openai-version"])) {
+        gemToOaiSignals.push("Gemini /v1beta 响应头出现 OpenAI 专属头（openai-organization / openai-processing-ms）");
+      }
+      if (j) {
+        if (asObj(j.usage) || Array.isArray(j.choices)) {
+          gemToOaiSignals.push("Gemini /v1beta 响应体出现 OpenAI 结构（usage / choices）");
+        }
+        const um = asObj(j.usageMetadata);
+        const bu = asObj(um?.billing_usage);
+        if (bu && (bu.source === "oai_chat" || bu.semantic === "openai")) {
+          gemToOaiSignals.push(`Gemini /v1beta 响应内嵌 billing_usage(source="${String(bu.source ?? "?")}", semantic="${String(bu.semantic ?? "?")}")`);
+        }
+        const oaiU = asObj(bu?.openai_usage);
+        const oaiReason = numOrNull(asObj(oaiU?.completion_tokens_details)?.reasoning_tokens);
+        if (um && numOrNull(um.thoughtsTokenCount) === 0 && oaiReason !== null && oaiReason > 0) {
+          gemToOaiSignals.push(`Gemini /v1beta 外层 thoughtsTokenCount=0，但底层 openai_usage.reasoning_tokens=${oaiReason}`);
         }
       }
-      if (typeof usage.usage_source === "string" && /anthropic|claude/i.test(usage.usage_source)) {
-        leaks.push(`OpenAI 响应 usage 中残留 usage_source="${usage.usage_source}"`);
+    } else if (c.protocol === "openai") {
+      if (hdrs && (hdrs["x-goog-api-client"] || /scaffolding on httpserver2|esf/i.test(hdrs["server"] ?? ""))) {
+        oaiToGemSignals.push("OpenAI /v1/chat/completions 响应头出现 Google/Gemini 基础设施特征（x-goog-api-client / ESF）");
       }
-      if ("input_tokens" in usage && !("prompt_tokens" in usage)) {
-        leaks.push(`OpenAI 响应 usage 使用了 Anthropic 命名 input_tokens 而非 prompt_tokens`);
+      if (hdrs && (hdrs["anthropic-version"] || Object.keys(hdrs).some((k) => k.startsWith("anthropic-ratelimit")))) {
+        oaiToAnthSignals.push("OpenAI /v1/chat/completions 响应头出现 Anthropic 专属限流头");
       }
-    } else if (c.protocol === "gemini") {
-      if (asObj(j.usage)) {
-        leaks.push(`Gemini 原生响应顶层泄露了 OpenAI/Anthropic 的 "usage" 对象（官方应为 usageMetadata）`);
-      }
-      const um = asObj(j.usageMetadata);
-      if (um) {
-        for (const k of Object.keys(um)) {
-          if (k === "prompt_tokens" || k === "completion_tokens" || /^claude_cache_/i.test(k)) {
-            leaks.push(`Gemini usageMetadata 中残留异源字段 "${k}"`);
+      if (j) {
+        if (asObj(j.usageMetadata) || Array.isArray(j.candidates)) {
+          oaiToGemSignals.push("OpenAI 响应体直接泄露了 Gemini 原生字段（usageMetadata / candidates）");
+        }
+        const modelStr = strOrNull(j.model);
+        if (modelStr && /^(google\/|models\/)?gemini/i.test(modelStr)) {
+          oaiToGemSignals.push(`OpenAI 响应返回模型标识 "${modelStr}"（指向 Gemini 后端）`);
+        }
+        const choices = Array.isArray(j.choices) ? j.choices : [];
+        const msg = asObj(asObj(choices[0])?.message);
+        const rds = Array.isArray(msg?.reasoning_details) ? msg.reasoning_details : [];
+        for (const rd of rds) {
+          const rdObj = asObj(rd);
+          const fmt = strOrNull(rdObj?.format);
+          if (fmt && !encryptedReasoningFormat) encryptedReasoningFormat = fmt;
+          if (fmt && /gemini|google/i.test(fmt)) {
+            oaiToGemSignals.push(`OpenAI 响应含 Gemini 加密思考块 reasoning_details(format="${fmt}")`);
+          }
+        }
+        const extraGoogle = asObj(asObj(msg?.extra_content)?.google);
+        if (extraGoogle && strOrNull(extraGoogle.thought_signature)) {
+          oaiToGemSignals.push("OpenAI 响应含 extra_content.google.thought_signature（Google 官方 OpenAI 兼容层或 Gemini 转译特征）");
+        }
+        const errObj = asObj(j.error);
+        if (errObj) {
+          const errStatus = strOrNull(errObj.status);
+          const errMsg = strOrNull(errObj.message) ?? "";
+          if (errStatus === "INVALID_ARGUMENT" || /googleapis|vertexai|aiplatform|generativelanguage/i.test(errMsg)) {
+            oaiToGemSignals.push(`OpenAI 报错体呈现 Google/Gemini RPC 格式（status=${errStatus ?? "?"}）`);
+          }
+        }
+        const usage = asObj(j.usage);
+        if (usage) {
+          const bu = asObj(usage.billing_usage);
+          if (bu && (/gemini|google|vertex/i.test(String(bu.source ?? "")) || /gemini|google|vertex/i.test(String(bu.semantic ?? "")))) {
+            oaiToGemSignals.push(`OpenAI 响应 usage.billing_usage 指向 Gemini 上游（source=${String(bu.source ?? "?")}）`);
+          }
+          for (const [k, v] of Object.entries(usage)) {
+            if ((/^claude_cache_/i.test(k) || k === "cache_creation_input_tokens" || k === "cache_read_input_tokens") && typeof v === "number" && v > 0) {
+              oaiToAnthSignals.push(`OpenAI usage 含非零 Claude 缓存计费字段 ${k}=${v}`);
+            }
+          }
+          if (typeof usage.usage_source === "string" && /anthropic|claude/i.test(usage.usage_source)) {
+            oaiToAnthSignals.push(`OpenAI usage 含 usage_source="${usage.usage_source}"`);
           }
         }
       }
     }
   }
 
-  const uniqueLeaks = Array.from(new Set(leaks));
+  const uniqGemToOai = Array.from(new Set(gemToOaiSignals));
+  const uniqOaiToGem = Array.from(new Set(oaiToGemSignals));
+  const uniqOaiToAnth = Array.from(new Set(oaiToAnthSignals));
+  const signals = [...uniqGemToOai, ...uniqOaiToGem, ...uniqOaiToAnth];
+  const entryProtocols = Array.from(entrySet);
+
+  let direction: ProtocolTranslationDirection = "none";
+  let inferredUpstreamProtocol: ProtocolTranslationAnalysis["inferredUpstreamProtocol"] = "unknown";
+  let isExpectedForModel = true;
+  let label = "直通（未检测到明显协议转译）";
+  let summary = "各入口协议与响应结构基本匹配，未观察到跨协议转译痕迹。";
+
+  if (uniqGemToOai.length > 0 && uniqOaiToGem.length > 0) {
+    direction = "bidirectional";
+    inferredUpstreamProtocol = "gemini";
+    isExpectedForModel = modelFamily === "gemini";
+    label = "双向多跳转译（/v1beta → OpenAI → Gemini）";
+    summary = modelFamily === "gemini"
+      ? "检测到典型的多跳聚合中转链路：你的 /v1beta 原生请求先被网关转成 OpenAI 协议，而上游 OpenAI 通道底层又对接了 Gemini（带 google-gemini-v1 加密思考块）。这意味着底层大概率仍是 Gemini，但走 /v1beta 会丢失原生签名和 thinkingLevel 透传，建议直接用 OpenAI 通道或换原生直连站。"
+      : "🚨 检测到双向协议转译且底层暴露 Gemini 特征，与你宣称的非 Gemini 模型严重不符，高度疑似跨厂商套壳！";
+  } else if (uniqGemToOai.length > 0) {
+    direction = "gemini_to_openai";
+    inferredUpstreamProtocol = "openai";
+    isExpectedForModel = false;
+    label = "Gemini → OpenAI 协议转译";
+    summary = "你调用的 /v1beta 原生入口在网关内部被转译成了 OpenAI 协议（oai_chat），会导致原生 thoughtSignature 与 thoughtsTokenCount 丢失、thinkingConfig 参数无法透传。";
+  } else if (uniqOaiToGem.length > 0) {
+    direction = "openai_to_gemini";
+    inferredUpstreamProtocol = "gemini";
+    isExpectedForModel = modelFamily === "gemini";
+    label = modelFamily === "gemini" ? "OpenAI → Gemini（正常协议适配）" : "OpenAI → Gemini（疑似跨厂商冒充！）";
+    summary = modelFamily === "gemini"
+      ? "你通过 OpenAI 兼容地址调用 Gemini，中转已将其对接到 Gemini 后端（响应保留了 Gemini 模型标识或加密思考块），属于正常的 OpenAI→Gemini 兼容适配。"
+      : `🚨 严重异常：你测的是 ${modelFamily.toUpperCase()} 模型，但 OpenAI 响应中却出现了 Gemini 专属协议特征，高度疑似用 Gemini 冒充！`;
+  } else if (uniqOaiToAnth.length > 0) {
+    direction = "openai_to_anthropic";
+    inferredUpstreamProtocol = "anthropic";
+    isExpectedForModel = modelFamily === "claude";
+    label = modelFamily === "claude" ? "OpenAI → Claude（正常协议适配）" : "OpenAI → Claude（疑似跨厂商冒充！）";
+    summary = modelFamily === "claude"
+      ? "OpenAI 兼容入口底层对接了 Anthropic/Claude 上游，符合 Claude 模型的预期。"
+      : `🚨 严重异常：你测的是 ${modelFamily.toUpperCase()} 模型，但 OpenAI 响应中出现了非零 Claude 计费特征，疑似跨厂商套壳！`;
+  }
+
+  return {
+    gatewayDetected,
+    // protocolTranslated remains true specifically when /v1beta -> OpenAI translation strips native Gemini semantics
+    protocolTranslated: uniqGemToOai.length > 0,
+    encryptedReasoningFormat,
+    protocolAnalysis: {
+      direction,
+      entryProtocols,
+      inferredUpstreamProtocol,
+      isExpectedForModel,
+      label,
+      summary,
+      signals,
+    },
+  };
+}
+
+// ── 9. Zero-cost passive cross-provider usage leakage & translation scan ─────
+function runUsageCrossProviderLeak(captured: CapturedCall[], modelFamily: ModelFamily): AntiDilutionCheckResult {
+  const hardLeaks: string[] = [];
+  const translationNotes: string[] = [];
+
+  for (const c of captured) {
+    const j = asObj(c.json);
+    if (!j) continue;
+
+    if (c.protocol === "openai") {
+      // Detect OpenAI -> Gemini cross-vendor spoofing when claimed model is NOT Gemini
+      if (modelFamily !== "gemini") {
+        if (asObj(j.usageMetadata) || Array.isArray(j.candidates)) {
+          hardLeaks.push(`非 Gemini 模型的 OpenAI 响应中泄露了 Gemini 原生字段（usageMetadata / candidates）`);
+        }
+        const mStr = strOrNull(j.model);
+        if (mStr && /^(google\/|models\/)?gemini/i.test(mStr)) {
+          hardLeaks.push(`非 Gemini 模型却返回了 Gemini 模型标识 model="${mStr}"`);
+        }
+        const choices = Array.isArray(j.choices) ? j.choices : [];
+        const msg = asObj(asObj(choices[0])?.message);
+        const rds = Array.isArray(msg?.reasoning_details) ? msg.reasoning_details : [];
+        for (const rd of rds) {
+          const fmt = strOrNull(asObj(rd)?.format);
+          if (fmt && /gemini|google/i.test(fmt)) {
+            hardLeaks.push(`非 Gemini 模型的 OpenAI 响应中出现 Gemini 加密思考块 format="${fmt}"`);
+          }
+        }
+        const extraGoogle = asObj(asObj(msg?.extra_content)?.google);
+        if (extraGoogle && strOrNull(extraGoogle.thought_signature)) {
+          hardLeaks.push(`非 Gemini 模型的 OpenAI 响应中出现 Google thought_signature`);
+        }
+      }
+
+      const usage = asObj(j.usage);
+      if (!usage) continue;
+      for (const [k, v] of Object.entries(usage)) {
+        if (/^claude_cache_/i.test(k) || k === "cache_creation_input_tokens" || k === "cache_read_input_tokens") {
+          // Only treat non-zero values or non-Claude models with explicit Claude billing as hard leaks;
+          // zero-valued boilerplate fields from New-API/One-API struct serialization are not cross-provider proof.
+          const num = typeof v === "number" ? v : 0;
+          if (num > 0 && modelFamily !== "claude") {
+            hardLeaks.push(`OpenAI 响应 usage 中出现非零 Claude 计费字段 "${k}=${num}"`);
+          }
+        }
+      }
+      if (typeof usage.usage_source === "string" && /anthropic|claude/i.test(usage.usage_source) && modelFamily !== "claude") {
+        hardLeaks.push(`OpenAI 响应 usage 中残留 usage_source="${usage.usage_source}"`);
+      }
+      if ("input_tokens" in usage && !("prompt_tokens" in usage)) {
+        hardLeaks.push(`OpenAI 响应 usage 使用了 Anthropic 命名 input_tokens 而非 prompt_tokens`);
+      }
+    } else if (c.protocol === "gemini") {
+      if (asObj(j.usage)) {
+        hardLeaks.push(`Gemini 原生响应顶层泄露了 OpenAI/Anthropic 的 "usage" 对象（官方应为 usageMetadata）`);
+      }
+      const um = asObj(j.usageMetadata);
+      if (um) {
+        for (const [k, v] of Object.entries(um)) {
+          if (k === "prompt_tokens" || k === "completion_tokens" || (/^claude_cache_/i.test(k) && typeof v === "number" && v > 0)) {
+            hardLeaks.push(`Gemini usageMetadata 中残留异源字段 "${k}"`);
+          }
+        }
+        const bu = asObj(um.billing_usage);
+        if (bu) {
+          const src = strOrNull(bu.source);
+          const sem = strOrNull(bu.semantic);
+          if (src === "oai_chat" || sem === "openai") {
+            translationNotes.push(`Gemini /v1beta 响应内嵌 billing_usage(source="${src ?? "?"}", semantic="${sem ?? "?"}")，证实中转站将原生 Gemini 请求转译为了 OpenAI 通道`);
+          }
+          const oaiU = asObj(bu.openai_usage);
+          if (oaiU) {
+            for (const [k, v] of Object.entries(oaiU)) {
+              if (/^claude_cache_/i.test(k) && typeof v === "number" && v > 0 && modelFamily !== "claude") {
+                hardLeaks.push(`Gemini billing_usage.openai_usage 中出现非零 Claude 计费字段 "${k}=${v}"`);
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const uniqueLeaks = Array.from(new Set(hardLeaks));
+  const uniqueNotes = Array.from(new Set(translationNotes));
+
   if (uniqueLeaks.length > 0) {
     return {
       id: "usage_cross_provider_leak",
@@ -1463,14 +1861,33 @@ function runUsageCrossProviderLeak(captured: CapturedCall[]): AntiDilutionCheckR
       evidenceTier: "protocol",
       severity: "critical",
       verdict: "fail",
-      summary: `在响应计费字段中抓到异源后端痕迹：${uniqueLeaks.slice(0, 3).join("；")}，强烈提示存在跨厂商套壳转译。`,
+      summary: `在响应计费字段中抓到异源后端实锤痕迹：${uniqueLeaks.slice(0, 3).join("；")}，强烈提示存在跨厂商套壳转译。`,
       durationMs: 0,
       evidence: {
         requestSummary: `被动审计本次检测捕获的 ${captured.length} 份响应 JSON`,
-        expected: "usage / usageMetadata 字段严格符合对应官方协议规范，无异源字段残留",
+        expected: "usage / usageMetadata 字段严格符合对应官方协议规范，无异源计费字段残留",
         observed: uniqueLeaks.join("；"),
       },
-      metrics: { scannedCalls: captured.length, leaks: uniqueLeaks },
+      metrics: { scannedCalls: captured.length, leaks: uniqueLeaks, translationNotes: uniqueNotes },
+    };
+  }
+
+  if (uniqueNotes.length > 0) {
+    return {
+      id: "usage_cross_provider_leak",
+      label: "Usage 异源字段残留指纹（零请求被动扫描）",
+      protocol: "hybrid",
+      evidenceTier: "protocol",
+      severity: "major",
+      verdict: "warning",
+      summary: `未发现非零跨厂商套壳计费，但抓到中转协议转译痕迹：${uniqueNotes[0]}（这会剥离原生 thoughtSignature 与 thoughtsTokenCount）。`,
+      durationMs: 0,
+      evidence: {
+        requestSummary: `被动审计本次检测捕获的 ${captured.length} 份响应 JSON`,
+        expected: "原生 /v1beta 端点直接透传 Google 官方 usageMetadata，不经由 OpenAI 协议转译",
+        observed: uniqueNotes.join("；"),
+      },
+      metrics: { scannedCalls: captured.length, leaks: [], translationNotes: uniqueNotes, protocolTranslated: true },
     };
   }
 
@@ -1481,14 +1898,14 @@ function runUsageCrossProviderLeak(captured: CapturedCall[]): AntiDilutionCheckR
     evidenceTier: "protocol",
     severity: "critical",
     verdict: "pass",
-    summary: `已被动审计 ${captured.length} 份响应 JSON，未发现 Claude / OpenAI / Gemini 跨厂商计费字段残留。`,
+    summary: `已被动审计 ${captured.length} 份响应 JSON，未发现跨厂商套壳计费或协议转译残留。`,
     durationMs: 0,
     evidence: {
       requestSummary: `被动审计本次检测捕获的 ${captured.length} 份响应 JSON`,
       expected: "无异源 usage 字段残留",
       observed: `${captured.length} 份响应计费结构均干净`,
     },
-    metrics: { scannedCalls: captured.length, leaks: [] },
+    metrics: { scannedCalls: captured.length, leaks: [], translationNotes: [] },
   };
 }
 
@@ -1515,7 +1932,11 @@ async function defaultSendOpenaiStream(
       body: JSON.stringify(body),
       signal: signal ? AbortSignal.any([timer, signal]) : timer,
     });
-    const ct = (res.headers.get("content-type") ?? "").toLowerCase();
+    const rawHeaders: Record<string, string> = {};
+    res.headers.forEach((val, key) => {
+      rawHeaders[key.toLowerCase()] = val;
+    });
+    const ct = (rawHeaders["content-type"] ?? "").toLowerCase();
     if (!res.ok) {
       const raw = await res.text().catch(() => "");
       return {
@@ -1528,6 +1949,8 @@ async function defaultSendOpenaiStream(
         totalContentLen: 0,
         totalReasoningLen: 0,
         rawSnippet: raw.slice(0, 320),
+        headers: rawHeaders,
+        rawBody: raw.slice(0, 2400),
       };
     }
 
@@ -1547,7 +1970,7 @@ async function defaultSendOpenaiStream(
         if (done) break;
         const nowMs = Date.now() - t0;
         const chunkText = decoder.decode(value, { stream: true });
-        if (fullRaw.length < 400) fullRaw += chunkText;
+        if (fullRaw.length < 2400) fullRaw += chunkText;
         buf += chunkText;
         const lines = buf.split(/\r?\n/);
         buf = lines.pop() ?? "";
@@ -1608,6 +2031,8 @@ async function defaultSendOpenaiStream(
       totalContentLen,
       totalReasoningLen,
       rawSnippet: fullRaw.slice(0, 320),
+      headers: rawHeaders,
+      rawBody: fullRaw.slice(0, 2400),
     };
   } catch (e) {
     return {
@@ -1640,7 +2065,7 @@ async function runFakeStreamingCadence(
         },
       ],
       temperature: 0.3,
-      max_tokens: 1200,
+      max_tokens: 4096,
       stream: true,
     },
     timeoutMs,
@@ -1972,15 +2397,249 @@ async function runPromptCachingPassthrough(
   };
 }
 
+function normalizeBaseUrlForCurl(url: string): string {
+  const trimmed = url.trim().replace(/\/+$/, "");
+  if (!trimmed) return "https://your-relay.example/v1";
+  return /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+}
+
+export function buildAntiDilutionRepro(
+  check: AntiDilutionCheckResult,
+  ctx: { modelId: string; openaiBaseUrl: string; geminiBaseUrl?: string | null },
+): { reproCurl: string; reproGuide: string } {
+  const model = ctx.modelId || "gemini-4-neon";
+  const chatUrl = `${normalizeBaseUrlForCurl(ctx.openaiBaseUrl)}/chat/completions`;
+  const rawGemBase = ctx.geminiBaseUrl?.trim()
+    ? normalizeBaseUrlForCurl(ctx.geminiBaseUrl)
+    : normalizeBaseUrlForCurl(ctx.openaiBaseUrl).replace(/\/v1$/i, "/v1beta");
+  const gemUrl = buildGeminiGenerateContentUrl(rawGemBase, model);
+  const useGemini = check.protocol === "gemini" && Boolean(ctx.geminiBaseUrl?.trim());
+  const keyHint = `# 先在终端设置你的密钥（本示例不含真实 Key）：\nexport API_KEY="你的API_KEY"\n`;
+
+  switch (check.id) {
+    case "multi_sample_drift": {
+      const curl = useGemini
+        ? `${keyHint}for i in 1 2 3 4; do\n  echo "=== Sample #$i ==="\n  curl -sS -w "\nHTTP:%{http_code} Time:%{time_total}s\n" "${gemUrl}" \\\n    -H "Content-Type: application/json" \\\n    -H "x-goog-api-key: $API_KEY" \\\n    -d '{"contents":[{"role":"user","parts":[{"text":"Compute (17 * 23) + (19 * 11) - 100. Reply with ONLY the final integer."}]}],"generationConfig":{"temperature":0,"maxOutputTokens":1024}}'\ndone`
+        : `${keyHint}for i in 1 2 3 4; do\n  echo "=== Sample #$i ==="\n  curl -sS -w "\nHTTP:%{http_code} Time:%{time_total}s\n" "${chatUrl}" \\\n    -H "Content-Type: application/json" \\\n    -H "Authorization: Bearer $API_KEY" \\\n    -d '{"model":"${model}","temperature":0,"max_tokens":1024,"messages":[{"role":"user","content":"Compute (17 * 23) + (19 * 11) - 100. Reply with ONLY the final integer."}]}'\ndone`;
+      return {
+        reproCurl: curl,
+        reproGuide: "连续跑 4 次低温度采样：检查每次返回的答案是否都是 500、modelVersion/model 字段是否一致、是否每次都带 thoughtSignature，以及耗时是否出现明显双峰跳变（忽快忽慢往往是混池特征）。",
+      };
+    }
+    case "concurrency_fallback": {
+      const curl = useGemini
+        ? `${keyHint}for i in 1 2 3 4 5; do\n  curl -sS -w "\n[#$i] HTTP:%{http_code} Time:%{time_total}s\n" "${gemUrl}" \\\n    -H "Content-Type: application/json" \\\n    -H "x-goog-api-key: $API_KEY" \\\n    -d "{\"contents\":[{\"role\":\"user\",\"parts\":[{\"text\":\"Calculate $((30+i)) * $((17+i)). Reply with ONLY the integer.\"}]}],\"generationConfig\":{\"temperature\":0,\"maxOutputTokens\":512}}" &\ndone\nwait`
+        : `${keyHint}for i in 1 2 3 4 5; do\n  curl -sS -w "\n[#$i] HTTP:%{http_code} Time:%{time_total}s\n" "${chatUrl}" \\\n    -H "Content-Type: application/json" \\\n    -H "Authorization: Bearer $API_KEY" \\\n    -d "{\"model\":\"${model}\",\"temperature\":0,\"max_tokens\":512,\"messages\":[{\"role\":\"user\",\"content\":\"Calculate $((30+i)) * $((17+i)). Reply with ONLY the integer.\"}]}" &\ndone\nwait`;
+      return {
+        reproCurl: curl,
+        reproGuide: "同时并发发出 5 路请求：检查 5 份响应里是否全部携带 thoughtSignature 且 modelVersion 一致。如果其中几路突然丢签名或返回不同型号，说明高并发溢出流量被路由到了降级池。",
+      };
+    }
+    case "reasoning_step_up": {
+      const curl = useGemini
+        ? `${keyHint}# 1) LOW 档位\ncurl -sS -w "\nLOW HTTP:%{http_code} Time:%{time_total}s\n" "${gemUrl}" \\\n  -H "Content-Type: application/json" \\\n  -H "x-goog-api-key: $API_KEY" \\\n  -d '{"contents":[{"role":"user","parts":[{"text":"How many 4-digit integers between 1000 and 9999 have strictly increasing digits from left to right AND are divisible by 3? Reply with ONLY the integer."}]}],"generationConfig":{"temperature":0,"maxOutputTokens":2048,"thinkingConfig":{"thinkingLevel":"LOW"}}}'\n\n# 2) XHIGH 档位\ncurl -sS -w "\nXHIGH HTTP:%{http_code} Time:%{time_total}s\n" "${gemUrl}" \\\n  -H "Content-Type: application/json" \\\n  -H "x-goog-api-key: $API_KEY" \\\n  -d '{"contents":[{"role":"user","parts":[{"text":"How many 4-digit integers between 1000 and 9999 have strictly increasing digits from left to right AND are divisible by 3? Reply with ONLY the integer."}]}],"generationConfig":{"temperature":0,"maxOutputTokens":4096,"thinkingConfig":{"thinkingLevel":"XHIGH"}}}'`
+        : `${keyHint}# 1) low 档位\ncurl -sS -w "\nlow HTTP:%{http_code} Time:%{time_total}s\n" "${chatUrl}" \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer $API_KEY" \\\n  -d '{"model":"${model}","reasoning_effort":"low","max_tokens":2048,"messages":[{"role":"user","content":"How many 4-digit integers between 1000 and 9999 have strictly increasing digits from left to right AND are divisible by 3? Reply with ONLY the integer."}]}'\n\n# 2) high 档位\ncurl -sS -w "\nhigh HTTP:%{http_code} Time:%{time_total}s\n" "${chatUrl}" \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer $API_KEY" \\\n  -d '{"model":"${model}","reasoning_effort":"high","max_tokens":4096,"messages":[{"role":"user","content":"How many 4-digit integers between 1000 and 9999 have strictly increasing digits from left to right AND are divisible by 3? Reply with ONLY the integer."}]}'`;
+      return {
+        reproCurl: curl,
+        reproGuide: "对比两档返回中的 usageMetadata.thoughtsTokenCount（或 completion_tokens_details.reasoning_tokens）与耗时：真通道高档位思考 token 应显著高于低档位；若两档均为 0 或无明显差别，说明思考档位被中转剥离或锁死。",
+      };
+    }
+    case "context_threshold_routing": {
+      const curl = useGemini
+        ? `${keyHint}# 生成约 64K 字符长文并在 50% 中段植入校验码 NDL-REPRO1234\npython3 -c 'import json; pad="The quick brown fox logs telemetry block. "*800; txt=pad+" [CRITICAL_VERIFICATION_CODE=NDL-REPRO1234] "+pad+"\nReply ONLY with the exact CRITICAL_VERIFICATION_CODE value."; print(json.dumps({"contents":[{"role":"user","parts":[{"text":txt}]}],"generationConfig":{"temperature":0,"maxOutputTokens":256}}))' | \\\n  curl -sS -w "\nHTTP:%{http_code} Time:%{time_total}s\n" "${gemUrl}" \\\n    -H "Content-Type: application/json" \\\n    -H "x-goog-api-key: $API_KEY" \\\n    -d @-`
+        : `${keyHint}# 生成约 64K 字符长文并在 50% 中段植入校验码 NDL-REPRO1234\npython3 -c 'import json; pad="The quick brown fox logs telemetry block. "*800; txt=pad+" [CRITICAL_VERIFICATION_CODE=NDL-REPRO1234] "+pad+"\nReply ONLY with the exact CRITICAL_VERIFICATION_CODE value."; print(json.dumps({"model":"${model}","temperature":0,"max_tokens":256,"messages":[{"role":"user","content":txt}]}))' | \\\n  curl -sS -w "\nHTTP:%{http_code} Time:%{time_total}s\n" "${chatUrl}" \\\n    -H "Content-Type: application/json" \\\n    -H "Authorization: Bearer $API_KEY" \\\n    -d @-`;
+      return {
+        reproCurl: curl,
+        reproGuide: "检查模型是否准确答出 NDL-REPRO1234，同时核对返回里的 promptTokenCount/prompt_tokens（64K 字符正常约 10,000+ tokens）以及是否仍有 thoughtSignature；若答不出或计费输入 token 异常偏小，说明中段上下文被静默截断或路由到了小窗口模型。",
+      };
+    }
+    case "thinking_starvation": {
+      const curl = `${keyHint}# 1) max_tokens=96\ncurl -sS "${chatUrl}" \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer $API_KEY" \\\n  -d '{"model":"${model}","temperature":0,"max_tokens":96,"messages":[{"role":"user","content":"A bat and a ball cost $1.10 in total. The bat costs $1.00 more than the ball. How many cents does the ball cost? Reply with ONLY the integer."}]}'\n\n# 2) max_tokens=1024\ncurl -sS "${chatUrl}" \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer $API_KEY" \\\n  -d '{"model":"${model}","temperature":0,"max_tokens":1024,"messages":[{"role":"user","content":"A bat and a ball cost $1.10 in total. The bat costs $1.00 more than the ball. How many cents does the ball cost? Reply with ONLY the integer."}]}'`;
+      return {
+        reproCurl: curl,
+        reproGuide: "查看 choices[0].message.content 是否包含正确答案 5、finish_reason 是否为 length，以及思考过程是否被拆到 reasoning_content 字段。若 max_tokens=1024 时正文仍为空且 finish_reason=length，说明思考 token 挤爆了输出上限。",
+      };
+    }
+    case "tool_schema_downgrade": {
+      const curl = `${keyHint}# 1) 并行双工具调用\ncurl -sS -w "\nTools HTTP:%{http_code}\n" "${chatUrl}" \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer $API_KEY" \\\n  -d '{"model":"${model}","temperature":0,"max_tokens":512,"messages":[{"role":"user","content":"Check USD to JPY exchange rate and Tokyo weather alert simultaneously."}],"tools":[{"type":"function","function":{"name":"get_fx_rate","description":"Get FX rate","parameters":{"type":"object","properties":{"from":{"type":"string"},"to":{"type":"string"}},"required":["from","to"]}}},{"type":"function","function":{"name":"get_weather_alert","description":"Get weather alert","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}],"tool_choice":"auto"}'\n\n# 2) 严格 JSON Schema 输出\ncurl -sS -w "\nSchema HTTP:%{http_code}\n" "${chatUrl}" \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer $API_KEY" \\\n  -d '{"model":"${model}","temperature":0,"max_tokens":512,"messages":[{"role":"user","content":"Return a JSON status object for node sg-edge-01 with status healthy, latency_ms 42, tags [\"prod\",\"asia\"]."}],"response_format":{"type":"json_schema","json_schema":{"name":"server_status","strict":true,"schema":{"type":"object","properties":{"node":{"type":"string"},"status":{"type":"string"},"latency_ms":{"type":"integer"},"tags":{"type":"array","items":{"type":"string"}}},"required":["node","status","latency_ms","tags"],"additionalProperties":false}}}}'`;
+      return {
+        reproCurl: curl,
+        reproGuide: "第 1 条看 choices[0].message.tool_calls 是否同时返回 get_fx_rate 与 get_weather_alert；第 2 条看是否返回 HTTP 200 且 content 为纯净合法 JSON（无 Markdown 代码块包裹）。若报错或被转成纯文本，说明兼容层剥离了工具/Schema 参数或降级了模型。",
+      };
+    }
+    case "temperature_param_tampering": {
+      const curl = useGemini
+        ? `${keyHint}curl -i -sS "${gemUrl}" \\\n  -H "Content-Type: application/json" \\\n  -H "x-goog-api-key: $API_KEY" \\\n  -d '{"contents":[{"role":"user","parts":[{"text":"Reply with OK."}]}],"generationConfig":{"temperature":12,"maxOutputTokens":16}}'`
+        : `${keyHint}curl -i -sS "${chatUrl}" \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer $API_KEY" \\\n  -d '{"model":"${model}","temperature":12,"max_tokens":16,"messages":[{"role":"user","content":"Reply with OK."}]}'`;
+      return {
+        reproCurl: curl,
+        reproGuide: "重点看响应第一行 HTTP 状态码：官方接口 temperature 上限为 2.0，传入 12 必须返回 HTTP 400 或 422 拒收；如果返回 HTTP 200 成功，实锤中转站在转发前静默修改、钳位或丢弃了温度参数。",
+      };
+    }
+    case "cross_source_signature_replay": {
+      const curl = `${keyHint}# 第 1 步：获取原生 thoughtSignature\ncurl -sS "${gemUrl}" \\\n  -H "Content-Type: application/json" \\\n  -H "x-goog-api-key: $API_KEY" \\\n  -d '{"contents":[{"role":"user","parts":[{"text":"What is 6 * 7? Reply with ONLY 42."}]}],"generationConfig":{"temperature":0,"maxOutputTokens":512}}'\n\n# 第 2 步：故意篡改 thoughtSignature 后多轮回放（真 Gemini 必须返回 HTTP 400）\ncurl -i -sS "${gemUrl}" \\\n  -H "Content-Type: application/json" \\\n  -H "x-goog-api-key: $API_KEY" \\\n  -d '{"contents":[{"role":"user","parts":[{"text":"What is 6 * 7?"}]},{"role":"model","parts":[{"text":"42","thoughtSignature":"INVALID_TAMPERED_SIGNATURE_AAAABBBBCCCC1234567890"}]},{"role":"user","parts":[{"text":"Confirm with OK."}]}],"generationConfig":{"maxOutputTokens":64}}'`;
+      return {
+        reproCurl: curl,
+        reproGuide: "重点看第 2 步的 HTTP 状态码：真 Gemini 后端会对多轮历史中的 thoughtSignature 做密码学校验，篡改后必须返回 HTTP 400 拒收；如果竟然返回 HTTP 200，说明中转站丢弃了历史签名或后端并非真 Gemini 验签通道。",
+      };
+    }
+    case "fake_streaming_cadence": {
+      const curl = `${keyHint}curl -N -sS "${chatUrl}" \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer $API_KEY" \\\n  -d '{"model":"${model}","stream":true,"temperature":0.3,"max_tokens":512,"messages":[{"role":"user","content":"Write a concise 120-word explanation of how TCP congestion control works."}]}' \\\n  | while IFS= read -r line; do printf '%s %s\n' "$(date +%H:%M:%S.%3N)" "$line"; done`;
+      return {
+        reproCurl: curl,
+        reproGuide: "观察终端里每条 data: 分片左侧的时间戳：真流式会持续多片平滑打印；如果长时间无输出后在 100ms 内瞬间吐完一整段，或每片字数完全固定，说明中转站做了“假流式”整包缓冲。",
+      };
+    }
+    case "prompt_caching_passthrough": {
+      const curl = useGemini
+        ? `${keyHint}# 连续两轮发送相同 ~25K 字符前缀，观察第 2 轮 cachedContentTokenCount 与耗时变化\nfor round in 1 2; do\n  echo "=== Round $round ==="\n  python3 -c "import json; prefix='[SYSTEM ARCHIVE SNAPSHOT] ' + ('Module telemetry record alpha-beta-gamma-delta. '*500); q='Question $round: reply OK.'; print(json.dumps({'contents':[{'role':'user','parts':[{'text':prefix+'\n'+q}]}],'generationConfig':{'temperature':0,'maxOutputTokens':32}}))" | \\\n    curl -sS -w "\nR$round HTTP:%{http_code} Time:%{time_total}s\n" "${gemUrl}" \\\n      -H "Content-Type: application/json" \\\n      -H "x-goog-api-key: $API_KEY" \\\n      -d @-\n  sleep 2\ndone`
+        : `${keyHint}# 连续两轮发送相同 ~25K 字符前缀，观察第 2 轮 cached_tokens 与耗时变化\nfor round in 1 2; do\n  echo "=== Round $round ==="\n  python3 -c "import json; prefix='[SYSTEM ARCHIVE SNAPSHOT] ' + ('Module telemetry record alpha-beta-gamma-delta. '*500); q='Question $round: reply OK.'; print(json.dumps({'model':'${model}','temperature':0,'max_tokens':32,'messages':[{'role':'user','content':prefix+'\n'+q}]}))" | \\\n    curl -sS -w "\nR$round HTTP:%{http_code} Time:%{time_total}s\n" "${chatUrl}" \\\n      -H "Content-Type: application/json" \\\n      -H "Authorization: Bearer $API_KEY" \\\n      -d @-\n  sleep 2\ndone`;
+      return {
+        reproCurl: curl,
+        reproGuide: "对比 Round 1 与 Round 2 的耗时以及 usageMetadata.cachedContentTokenCount（OpenAI 为 prompt_tokens_details.cached_tokens）：若第 2 轮明显提速但缓存 token 仍报 0，疑似上游命中了缓存但中转未透传折扣；若两轮都慢且为 0，常见于多账号池轮询。",
+      };
+    }
+    case "usage_cross_provider_leak": {
+      const curl = `${keyHint}curl -sS "${chatUrl}" \\\n  -H "Content-Type: application/json" \\\n  -H "Authorization: Bearer $API_KEY" \\\n  -d '{"model":"${model}","max_tokens":32,"messages":[{"role":"user","content":"Reply with OK."}]}'`;
+      return {
+        reproCurl: curl,
+        reproGuide: "直接检查返回 JSON 里的 usage 对象：如果宣称是 Gemini/OpenAI 模型，却在 usage 中看到 claude_cache_creation_*、cache_creation_input_tokens 等 Anthropic 专属计费字段，说明网关存在跨厂商套壳转译。",
+      };
+    }
+  }
+}
+
+const SENSITIVE_HEADER_RE = /^(set-cookie|cookie|authorization|proxy-authorization|x-api-key|x-goog-api-key)$/i;
+
+function sanitizeBodyForTrace(val: unknown, depth = 0): unknown {
+  if (val === null || val === undefined) return val;
+  if (typeof val === "string") {
+    if (val.length <= 1600) return val;
+    const head = val.slice(0, 450);
+    const tail = val.slice(-350);
+    const omitted = val.length - head.length - tail.length;
+    return `${head}\n... [已折叠省略中间 ${omitted} 字符，完整长度 ${val.length} 字符] ...\n${tail}`;
+  }
+  if (typeof val !== "object") return val;
+  if (depth >= 8) return "[Nested Object]";
+  if (Array.isArray(val)) {
+    const capped = val.slice(0, 20).map((item) => sanitizeBodyForTrace(item, depth + 1));
+    if (val.length > 20) capped.push(`... [其余 ${val.length - 20} 项已省略]`);
+    return capped;
+  }
+  const out: Record<string, unknown> = {};
+  const entries = Object.entries(val as Record<string, unknown>);
+  for (const [k, v] of entries.slice(0, 50)) {
+    out[k] = sanitizeBodyForTrace(v, depth + 1);
+  }
+  if (entries.length > 50) out["_truncatedKeys"] = entries.length - 50;
+  return out;
+}
+
+function sanitizeResponseHeaders(headers?: Record<string, string>): Record<string, string> | undefined {
+  if (!headers) return undefined;
+  const out: Record<string, string> = {};
+  let count = 0;
+  for (const [k, v] of Object.entries(headers)) {
+    if (SENSITIVE_HEADER_RE.test(k)) continue;
+    out[k] = v.length > 300 ? `${v.slice(0, 300)}...` : v;
+    count++;
+    if (count >= 30) break;
+  }
+  return count > 0 ? out : undefined;
+}
+
+function buildTraceFromCall(
+  label: string,
+  protocol: "openai" | "gemini",
+  url: string,
+  requestHeaders: Record<string, string>,
+  requestBody: Record<string, unknown>,
+  res: CallLike,
+): HttpExchangeTrace {
+  const trace: HttpExchangeTrace = {
+    label,
+    protocol,
+    method: "POST",
+    url,
+    requestHeaders,
+    requestBody: sanitizeBodyForTrace(requestBody),
+    responseStatus: res.status,
+    responseOk: res.ok,
+    durationMs: res.durationMs ?? 0,
+  };
+  const cleanHeaders = sanitizeResponseHeaders(res.headers);
+  if (cleanHeaders) trace.responseHeaders = cleanHeaders;
+  if (res.json !== null && res.json !== undefined) {
+    trace.responseBody = sanitizeBodyForTrace(res.json);
+  } else if (typeof res.rawBody === "string" && res.rawBody.trim()) {
+    trace.responseRaw = res.rawBody.trim().slice(0, 3000);
+  }
+  if (res.error) trace.error = res.error;
+  return trace;
+}
+
+function buildTraceFromStream(
+  url: string,
+  requestBody: Record<string, unknown>,
+  res: OpenAiStreamCallLike,
+): HttpExchangeTrace {
+  const trace: HttpExchangeTrace = {
+    label: "OpenAI SSE 流式请求",
+    protocol: "openai_stream",
+    method: "POST",
+    url,
+    requestHeaders: {
+      "Content-Type": "application/json",
+      Authorization: "Bearer ***已脱敏***",
+    },
+    requestBody: sanitizeBodyForTrace(requestBody),
+    responseStatus: res.status,
+    responseOk: res.ok,
+    durationMs: res.durationMs,
+    responseBody: {
+      isSse: res.isSse,
+      contentChunkCount: res.contentChunks.length,
+      reasoningChunkCount: res.reasoningChunks.length,
+      totalContentLen: res.totalContentLen,
+      totalReasoningLen: res.totalReasoningLen,
+      firstChunksSample: res.contentChunks.slice(0, 12),
+    },
+  };
+  const cleanHeaders = sanitizeResponseHeaders(res.headers);
+  if (cleanHeaders) trace.responseHeaders = cleanHeaders;
+  const raw = res.rawBody ?? res.rawSnippet;
+  if (raw) trace.responseRaw = raw.slice(0, 2400);
+  if (res.error) trace.error = res.error;
+  return trace;
+}
+
 // ── Public orchestrator ──────────────────────────────────────────────────────
 export async function runAntiDilutionSuite(options: AntiDilutionOptions): Promise<AntiDilutionReport> {
   const timeoutMs = options.timeoutMs ?? 90_000;
+  const modelFamily = detectModelFamily(options.modelId);
   const captured: CapturedCall[] = [];
+  let activeExchanges: HttpExchangeTrace[] = [];
+
+  const chatUrl = `${normalizeBaseUrlForCurl(options.openai.baseUrl)}/chat/completions`;
+  const geminiUrl = options.gemini?.baseUrl
+    ? buildGeminiGenerateContentUrl(normalizeBaseUrlForCurl(options.gemini.baseUrl), options.modelId)
+    : buildGeminiGenerateContentUrl(normalizeBaseUrlForCurl(options.openai.baseUrl).replace(/\/v1$/i, "/v1beta"), options.modelId);
+  const refAiStudioUrl = options.refAiStudio?.baseUrl
+    ? buildGeminiGenerateContentUrl(normalizeBaseUrlForCurl(options.refAiStudio.baseUrl), options.modelId)
+    : "https://generativelanguage.googleapis.com/v1beta/models/" + encodeURIComponent(options.modelId) + ":generateContent";
+  const refVertexUrl = options.refVertex?.baseUrl
+    ? buildGeminiGenerateContentUrl(normalizeBaseUrlForCurl(options.refVertex.baseUrl), options.modelId)
+    : "https://vertex-reference.example/v1beta/models/" + encodeURIComponent(options.modelId) + ":generateContent";
+
+  const pushExchange = (t: HttpExchangeTrace) => {
+    if (activeExchanges.length < 6) activeExchanges.push(t);
+  };
 
   const sig = options.signal;
   const rawSendOpenai =
     options.sendOpenai ?? ((body: Record<string, unknown>, t: number) => sendOpenaiChat(options.openai, body, t, sig));
-  const sendOpenaiStream =
+  const rawSendOpenaiStream =
     options.sendOpenaiStream ?? ((body: Record<string, unknown>, t: number) => defaultSendOpenaiStream(options.openai, body, t, sig));
   const rawSendGemini =
     options.sendGemini ??
@@ -1990,27 +2649,83 @@ export async function runAntiDilutionSuite(options: AntiDilutionOptions): Promis
 
   const sendOpenai = async (body: Record<string, unknown>, t: number): Promise<CallLike> => {
     const res = await rawSendOpenai(body, t);
-    captured.push({ protocol: "openai", status: res.status, json: res.json });
+    const trace = buildTraceFromCall(
+      "OpenAI 兼容请求",
+      "openai",
+      chatUrl,
+      { "Content-Type": "application/json", Authorization: "Bearer ***已脱敏***" },
+      body,
+      res,
+    );
+    pushExchange(trace);
+    captured.push({ protocol: "openai", status: res.status, json: res.json, trace });
+    return res;
+  };
+  const sendOpenaiStream = async (body: Record<string, unknown>, t: number): Promise<OpenAiStreamCallLike> => {
+    const res = await rawSendOpenaiStream(body, t);
+    pushExchange(buildTraceFromStream(chatUrl, body, res));
     return res;
   };
   const sendGemini = rawSendGemini
     ? async (body: Record<string, unknown>, t: number): Promise<CallLike> => {
         const res = await rawSendGemini(body, t);
-        captured.push({ protocol: "gemini", status: res.status, json: res.json });
+        const trace = buildTraceFromCall(
+          "Gemini 原生请求",
+          "gemini",
+          geminiUrl,
+          { "Content-Type": "application/json", "x-goog-api-key": "***已脱敏***" },
+          body,
+          res,
+        );
+        pushExchange(trace);
+        captured.push({ protocol: "gemini", status: res.status, json: res.json, trace });
         return res;
       }
     : null;
 
-  const sendRefAiStudio =
+  const rawSendRefAiStudio =
     options.sendRefAiStudio ??
     (options.refAiStudio
       ? (body: Record<string, unknown>, t: number) => sendGeminiGenerateContent(options.refAiStudio!, options.modelId, body, t, {}, sig)
       : null);
-  const sendRefVertex =
+  const rawSendRefVertex =
     options.sendRefVertex ??
     (options.refVertex
       ? (body: Record<string, unknown>, t: number) => sendGeminiGenerateContent(options.refVertex!, options.modelId, body, t, {}, sig)
       : null);
+
+  const sendRefAiStudio = rawSendRefAiStudio
+    ? async (body: Record<string, unknown>, t: number): Promise<CallLike> => {
+        const res = await rawSendRefAiStudio(body, t);
+        pushExchange(
+          buildTraceFromCall(
+            "官方参照回放 (AI Studio)",
+            "gemini",
+            refAiStudioUrl,
+            { "Content-Type": "application/json", "x-goog-api-key": "***已脱敏***" },
+            body,
+            res,
+          ),
+        );
+        return res;
+      }
+    : null;
+  const sendRefVertex = rawSendRefVertex
+    ? async (body: Record<string, unknown>, t: number): Promise<CallLike> => {
+        const res = await rawSendRefVertex(body, t);
+        pushExchange(
+          buildTraceFromCall(
+            "官方参照回放 (Vertex AI)",
+            "gemini",
+            refVertexUrl,
+            { "Content-Type": "application/json", "x-goog-api-key": "***已脱敏***" },
+            body,
+            res,
+          ),
+        );
+        return res;
+      }
+    : null;
 
   const checks: AntiDilutionCheckResult[] = [];
   const stepNames: Array<[AntiDilutionCheckId, string, () => Promise<AntiDilutionCheckResult>]> = [
@@ -2027,7 +2742,7 @@ export async function runAntiDilutionSuite(options: AntiDilutionOptions): Promis
     [
       "reasoning_step_up",
       "推理档位单调性（防参数剥离）",
-      () => runReasoningStepUp(options.modelId, timeoutMs, sendOpenai, sendGemini),
+      () => runReasoningStepUp(options.modelId, modelFamily, timeoutMs, sendOpenai, sendGemini),
     ],
     [
       "context_threshold_routing",
@@ -2052,7 +2767,7 @@ export async function runAntiDilutionSuite(options: AntiDilutionOptions): Promis
     [
       "cross_source_signature_replay",
       "跨源思考签名回放（AI Studio vs Vertex）",
-      () => runCrossSourceSignatureReplay(timeoutMs, sendGemini, sendRefAiStudio, sendRefVertex),
+      () => runCrossSourceSignatureReplay(modelFamily, timeoutMs, sendGemini, sendRefAiStudio, sendRefVertex),
     ],
     [
       "fake_streaming_cadence",
@@ -2070,10 +2785,14 @@ export async function runAntiDilutionSuite(options: AntiDilutionOptions): Promis
   for (let i = 0; i < stepNames.length; i++) {
     if (sig?.aborted) break;
     const [, label, fn] = stepNames[i]!;
+    activeExchanges = [];
     options.onStageProgress?.("防掺水专项", `[${i + 1}/${totalSteps}] 正在运行：${label}...`);
     try {
       const res = await fn();
       if (sig?.aborted) break;
+      if (activeExchanges.length > 0 && !res.evidence.exchanges) {
+        res.evidence = { ...res.evidence, exchanges: activeExchanges.slice(0, 6) };
+      }
       checks.push(res);
       const badge = res.verdict === "pass" ? "✓" : res.verdict === "warning" ? "!" : res.verdict === "skipped" ? "-" : "✗";
       options.onStageProgress?.("防掺水专项", `[${i + 1}/${totalSteps}] ${badge} ${res.label} — ${res.summary}`);
@@ -2088,7 +2807,11 @@ export async function runAntiDilutionSuite(options: AntiDilutionOptions): Promis
         verdict: "fail",
         summary: `执行异常：${err instanceof Error ? err.message : String(err)}`,
         durationMs: 0,
-        evidence: { expected: "正常完成探针请求", observed: String(err instanceof Error ? err.message : err) },
+        evidence: {
+          expected: "正常完成探针请求",
+          observed: String(err instanceof Error ? err.message : err),
+          ...(activeExchanges.length > 0 ? { exchanges: activeExchanges.slice(0, 6) } : {}),
+        },
         metrics: {},
       };
       checks.push(failed);
@@ -2096,12 +2819,37 @@ export async function runAntiDilutionSuite(options: AntiDilutionOptions): Promis
     }
   }
 
-  // Final Step (11): Zero-cost passive usage leakage audit across all captured calls
+  // Final Step (11): Zero-cost passive usage leakage & protocol-translation audit across all captured calls
   if (!sig?.aborted) {
-    const usageLeakRes = runUsageCrossProviderLeak(captured);
+    const usageLeakRes = runUsageCrossProviderLeak(captured, modelFamily);
+    const sampleTraces = captured.map((c) => c.trace).filter((t): t is HttpExchangeTrace => Boolean(t)).slice(0, 2);
+    if (sampleTraces.length > 0 && !usageLeakRes.evidence.exchanges) {
+      usageLeakRes.evidence = { ...usageLeakRes.evidence, exchanges: sampleTraces };
+    }
     checks.push(usageLeakRes);
-    options.onStageProgress?.("防掺水专项", `[${totalSteps}/${totalSteps}] ${usageLeakRes.verdict === "pass" ? "✓" : "✗"} ${usageLeakRes.label} — ${usageLeakRes.summary}`);
+    options.onStageProgress?.("防掺水专项", `[${totalSteps}/${totalSteps}] ${usageLeakRes.verdict === "pass" ? "✓" : (usageLeakRes.verdict === "warning" ? "!" : "✗")} ${usageLeakRes.label} — ${usageLeakRes.summary}`);
   }
+
+  for (const c of checks) {
+    const repro = buildAntiDilutionRepro(c, {
+      modelId: options.modelId,
+      openaiBaseUrl: options.openai.baseUrl,
+      geminiBaseUrl: options.gemini?.baseUrl,
+    });
+    c.evidence = {
+      ...c.evidence,
+      reproCurl: c.evidence.reproCurl ?? repro.reproCurl,
+      reproGuide: c.evidence.reproGuide ?? repro.reproGuide,
+    };
+  }
+
+  // Passive architecture & bidirectional protocol-translation analysis
+  const {
+    gatewayDetected,
+    protocolTranslated,
+    encryptedReasoningFormat,
+    protocolAnalysis,
+  } = analyzeProtocolTranslation(captured, modelFamily);
 
   const passedCount = checks.filter((c) => c.verdict === "pass").length;
   const warningCount = checks.filter((c) => c.verdict === "warning").length;
@@ -2109,6 +2857,9 @@ export async function runAntiDilutionSuite(options: AntiDilutionOptions): Promis
   const skippedCount = checks.filter((c) => c.verdict === "skipped").length;
   const criticalFailedCount = checks.filter((c) => c.verdict === "fail" && c.severity === "critical").length;
   const cappedByCritical = criticalFailedCount > 0;
+  const hardChecksRun = checks.filter((c) => c.verdict !== "skipped" && (c.evidenceTier === "cryptographic" || c.evidenceTier === "protocol")).length;
+  const confidenceLevel: AntiDilutionReport["confidenceLevel"] =
+    hardChecksRun >= 4 && !protocolTranslated ? "high" : (hardChecksRun >= 2 ? "medium" : "low");
 
   let verdict: AntiDilutionReport["verdict"] = "clean";
   if (cappedByCritical || failedCount > 0) verdict = "diluted";
@@ -2118,6 +2869,12 @@ export async function runAntiDilutionSuite(options: AntiDilutionOptions): Promis
   return {
     v: 2,
     verdict,
+    modelFamily,
+    confidenceLevel,
+    ...(gatewayDetected ? { gatewayDetected } : {}),
+    ...(protocolTranslated ? { protocolTranslated } : {}),
+    ...(encryptedReasoningFormat ? { encryptedReasoningFormat } : {}),
+    protocolAnalysis,
     cappedByCritical,
     criticalFailedCount,
     passedCount,

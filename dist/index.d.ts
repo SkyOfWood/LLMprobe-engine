@@ -1,5 +1,5 @@
-export { runProbes } from "./runner.js";
-export type { RunOptions, RunReport, ProbeResult, BaselineMap } from "./runner.js";
+export { runProbes, formatFetchError } from "./runner.js";
+export type { RunOptions, RunReport, ProbeResult, BaselineMap, PreflightReport } from "./runner.js";
 export { PROBE_SUITE, autoScore, generateCanary } from "./probe-suite.js";
 export type { ProbeDefinition, ProbeGroup, ScoringMode } from "./probe-suite.js";
 export { computeProbeScore } from "./probe-score.js";
@@ -83,4 +83,12 @@ export type { SubModelExtractorInput } from "./submodel-features.js";
 export { flattenLinguisticFeatures, matchSubModelsLinguistic, identifySubModelBayesian, baselinesFromDbRows, } from "./sub-model-matcher.js";
 export { bayesianScoreDisplayCalibrated, } from "./fingerprint-bayesian.js";
 export type { CalibratedScoreOptions, } from "./fingerprint-bayesian.js";
+export * from "./identity-signals/index.js";
+export { readChatJson, parseChatBody, collapseSseBody, ResponseReadError } from "./response-reader.js";
+export type { CollapsedChat } from "./response-reader.js";
+export * from "./upstream-source/index.js";
+export { createWebServer, startWebServer, renderDashboardHtml } from "./web-server.js";
+export type { WebServerOptions, ProbeRequestBody } from "./web-server.js";
+export { runAntiDilutionSuite, describeAntiDilution, formatAntiDilutionVerdictLabel } from "./anti-dilution.js";
+export type { AntiDilutionCheckId, AntiDilutionVerdict, EvidenceTier, CheckSeverity, AuditableEvidence, StreamChunkSample, OpenAiStreamCallLike, AntiDilutionCheckResult, AntiDilutionReport, AntiDilutionOptions, } from "./anti-dilution.js";
 //# sourceMappingURL=index.d.ts.map

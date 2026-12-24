@@ -49,6 +49,7 @@ export interface PreflightReport {
 
 export interface RunReport {
   baseUrl: string;
+  geminiBaseUrl?: string;
   modelId: string;
   claimedModel?: string;
   /** v0.15.0: Desensitized API key fingerprint (e.g. sk-ab12••••••9z) for auditable report sharing. Never stores the raw key. */
@@ -937,6 +938,7 @@ export async function runProbes(options: RunOptions): Promise<RunReport> {
 
   return {
     baseUrl,
+    geminiBaseUrl: geminiEp?.baseUrl,
     modelId,
     claimedModel: options.claimedModel,
     maskedApiKey: maskApiKey(apiKey),

@@ -13,3 +13,6 @@ paper/**/*.out
 paper/**/*.xdv
 paper/**/build*.log
 paper/**/b2c.log
+
+# Local web UI probe history
+.probe-history/
